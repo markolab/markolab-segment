@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools >= 61.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "markolab_cli"
+requires-python = ">=3.9"
+version = "0.0.1"
+description = "Markolab behavioral segmentation utilities"
+dependencies = [
+	"click",
+	"tqdm",
+	"markovids@git+https://github.com/markolab/markolab-segment.git"
+]
+
+[project.scripts]
+markolab-cli = "markolab_segment.cli:cli"
+
+
+# [tool.setuptools.packages.find]
+# where = ["src"]
+
+
