@@ -272,14 +272,22 @@ def _save_fit_metrics(kpms, project, model, data, iteration, fps, metrics):
     )
 
 
-def _label_frames(kpms, model, segments, config, n_frames, stride, apply_iters, parallel, verbose):
+def _label_frames(
+    kpms, model, segments, config, n_frames, stride, apply_iters, parallel, verbose,
+    *, syllable_movies=False,
+):
+    from jax_moseq.utils import get_durations
+
     labels = pd.array(np.full(n_frames, -1, dtype=np.int32), dtype="Int32")
+    durations = []
+    movie_coordinates, movie_results = {}, {}
     options = {**config, "parallel_message_passing": parallel, "verbose": verbose}
     logger.info("Applying model to %d segments (%d iterations each)", len(segments), apply_iters)
     for index, (key, (pose, rows)) in enumerate(segments.items(), 1):
         logger.debug("Segment %d/%d: %s (%d sampled frames, %d original rows)",
                      index, len(segments), key, len(pose), len(rows))
-        data, metadata = kpms.format_data({key: pose}, **config)
+        coordinates = {key: pose}
+        data, metadata = kpms.format_data(coordinates, **config)
         results = kpms.apply_model(
             model, data, metadata, num_iters=apply_iters, save_results=False,
             **options,
@@ -287,9 +295,58 @@ def _label_frames(kpms, model, segments, config, n_frames, stride, apply_iters, 
         syllables = np.asarray(results[key]["syllable"])
         if syllables.shape != (len(pose),) or (syllables < 0).any():
             raise ValueError(f"Unexpected syllable labels for {key}.")
+        # Count bouts within each segment so gaps and recording boundaries split bouts.
+        durations.append(get_durations(syllables))
         labels[rows] = np.repeat(syllables, stride)[:len(rows)]
+        if syllable_movies:
+            movie_coordinates[key] = coordinates[key]
+            movie_results[key] = {
+                field: np.asarray(results[key][field]) for field in ("syllable", "centroid", "heading")
+            }
     labels[labels == -1] = pd.NA
-    return labels
+    return labels, np.concatenate(durations), movie_coordinates, movie_results
+
+
+def _save_syllable_quality(project, labels, durations, fps):
+    import matplotlib.pyplot as plt
+
+    duration_seconds, counts = np.unique(durations / fps, return_counts=True)
+    cumulative_percent = 100 * counts.cumsum() / counts.sum()
+    frame_counts = labels.value_counts(dropna=True).sort_index()
+    occupancy = 100 * frame_counts / frame_counts.sum()
+    median = np.median(durations) / fps
+    fig, (duration_ax, occupancy_ax) = plt.subplots(1, 2, figsize=(10, 3.5))
+    try:
+        duration_ax.step(
+            np.r_[0.9 * duration_seconds[0], duration_seconds, 1.1 * duration_seconds[-1]],
+            np.r_[0, cumulative_percent, 100], where="post",
+        )
+        duration_ax.axvline(median, color="0.4", linestyle="--", label=f"Median {median:.2f} s")
+        duration_ax.set(xlabel="Bout duration (s)", ylabel="Cumulative bouts (%)", xscale="log",
+                        ylim=(0, 105), title="Bout duration")
+        duration_ax.legend()
+        occupancy_ax.bar(occupancy.index.to_numpy(dtype=int), occupancy.to_numpy(dtype=float))
+        occupancy_ax.set(xlabel="Syllable ID", ylabel="Labeled frames (%)", title="Occupancy")
+        fig.suptitle("Syllables after labeling all recordings")
+        fig.tight_layout()
+        fig.savefig(project / "syllable_quality.png", dpi=160)
+    finally:
+        plt.close(fig)
+    logger.info("Wrote syllable quality plots to %s", project / "syllable_quality.png")
+
+
+def _save_syllable_movies(kpms, project, coordinates, results, config, fps):
+    movie_dir = project / "syllable_movies"
+    for view, dimensions in (("top", [0, 1]), ("side", [0, 2])):
+        output_dir = movie_dir / view
+        logger.info("Rendering %s-view syllable movies to %s", view, output_dir)
+        kpms.generate_grid_movies(
+            results, output_dir=output_dir, coordinates=coordinates.copy(),
+            bodyparts=config["bodyparts"], use_bodyparts=config["use_bodyparts"],
+            skeleton=config["skeleton"], fps=fps, use_dims=dimensions, keypoints_only=True,
+            rows=2, cols=3, before_onset_sec=0.25, after_onset_sec=0.75,
+            sampling_options={"mode": "random"},
+        )
 
 
 def fit_syllables(
@@ -297,7 +354,7 @@ def fit_syllables(
     timestamp_key=TIMESTAMP_KEY, fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR,
     latent_dim=6, kappa=None, ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=50,
     fit_iters=500, apply_iters=100, serial=False, verbose=False, runs_dir=None, skeleton_edges=(),
-    **recording_options,
+    syllable_movies=False, **recording_options,
 ):
     """Fit syllables and write them with the chosen frame keys to a Parquet file."""
     source = Path(source)
@@ -340,9 +397,12 @@ def fit_syllables(
         "full_model_iterations": fit_iters,
     })
     del data, metadata, pca
-    sidecar[syllable_key] = _label_frames(
-        kpms, model, segments, config, len(sidecar), stride, apply_iters, parallel, verbose
+    labels, durations, movie_coordinates, movie_results = _label_frames(
+        kpms, model, segments, config, len(sidecar), stride, apply_iters, parallel, verbose,
+        syllable_movies=syllable_movies,
     )
+    sidecar[syllable_key] = labels
+    _save_syllable_quality(project, labels, durations, model_fps)
     with TemporaryDirectory(prefix=".kpms-output-", dir=output.parent) as staging:
         temporary_output = Path(staging) / output.name
         sidecar.to_parquet(temporary_output, index=False)
@@ -350,6 +410,8 @@ def fit_syllables(
     labeled = int(sidecar[syllable_key].count())
     logger.info("Wrote %s (%s labeled, %s unlabeled rows)",
                 output, f"{labeled:,}", f"{len(sidecar) - labeled:,}")
+    if syllable_movies:
+        _save_syllable_movies(kpms, project, movie_coordinates, movie_results, config, model_fps)
 
     return output
 

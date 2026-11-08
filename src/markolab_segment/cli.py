@@ -124,6 +124,8 @@ def _recording_options(command):
               help="Additional full-model iterations.")
 @click.option("--apply-iters", type=click.IntRange(min=1), default=100,
               help="Inference iterations per segment.")
+@click.option("--syllable-movies", is_flag=True,
+              help="Save top-down and side-view grid movies of example syllable bouts.")
 def cli(source, verbose, single_precision, **options):
     """Fit Keypoint-MoSeq to SOURCE and write frame-level syllables to Parquet."""
     _run(fit_syllables, source, verbose, single_precision, options)
