@@ -1,8 +1,12 @@
 """Fit a shared 3D Keypoint-MoSeq model and label the original frames."""
 
+from datetime import datetime, timezone
+import json
 import logging
 from pathlib import Path
+from shutil import copytree
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
@@ -29,7 +33,17 @@ AR_KAPPA_FACTOR = 10.0
 SCAN_KAPPAS = (1e2, 1e3, 1e4, 1e5, 1e6)
 SCAN_AR_ITERS = 8
 SCAN_FIT_ITERS = 30
+SCAN_TRAIN_SECONDS = 15.0
 TARGET_DURATION = 0.4
+
+
+def _create_run_directory(output, runs_dir):
+    root = Path(runs_dir) if runs_dir is not None else output.parent / "_kpms"
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    project = root / f"{timestamp}-{uuid4()}"
+    project.mkdir(parents=True)
+    logger.info("Saving Keypoint-MoSeq run artifacts to %s", project)
+    return project
 
 
 def _prepare_recordings(
@@ -38,6 +52,8 @@ def _prepare_recordings(
     coordinate_template=COORDINATE_TEMPLATE, since=None, fps=100, stride=3,
     train_seconds=None, gap_factor=GAP_FACTOR, min_segment_frames=MIN_SEGMENT_FRAMES,
 ):
+    if train_seconds == 0:
+        train_seconds = None
     if len(bodyparts) != len(set(bodyparts)):
         raise ValueError("Bodypart names must be unique.")
     parts = list(dict.fromkeys((*bodyparts, *(TAIL_PARTS if include_tail else ()))))
@@ -83,10 +99,11 @@ def _prepare_recordings(
         xyz = group[columns].to_numpy(dtype=np.float32, copy=True).reshape(-1, len(parts), 3)
         xyz[~np.isfinite(xyz)] = np.nan
         cuts = np.flatnonzero(np.diff(times) > gap_factor / fps) + 1
-        if train_seconds is not None:
-            span = times[-1] - times[0]
+        span = times[-1] - times[0]
+        use_clips = train_seconds is not None and span > 2 * train_seconds
+        if use_clips:
             clip_centers = times[0] + span * np.array([0.25, 0.75])
-            half_clip = min(train_seconds, span / 2) / 2
+            half_clip = train_seconds / 2
 
         for index, indices in enumerate(np.split(np.arange(len(group)), cuts)):
             sampled = indices[::stride]
@@ -99,11 +116,14 @@ def _prepare_recordings(
                 continue
             key = f"recording_{recording}_segment_{index}"
             segments[key] = (pose, rows[indices])
-            if train_seconds is not None:
+            if use_clips:
                 for half, center in enumerate(clip_centers):
                     clip = pose[np.abs(times[sampled] - center) < half_clip]
                     if len(clip) >= min_segment_frames:
                         training[f"{key}_clip_{half}"] = clip
+            elif train_seconds is not None:
+                # Keep short recordings intact when they fit within the clip budget.
+                training[key] = pose
 
     if train_seconds is None:
         # format_data replaces dictionary entries when it imputes missing points.
@@ -126,8 +146,7 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
     if missing:
         raise ValueError(f"Heading keypoints missing from the bodyparts: {', '.join(missing)}")
     logger.debug("Landmarks: %s; heading anchors: %s / %s", parts, anterior, posterior)
-    logger.debug("Temporary model project: %s", project)
-    # TemporaryDirectory has already created this empty project directory.
+    # The run directory already exists when Keypoint-MoSeq initializes it.
     # Use the heading anchors as a display edge, including on versions that
     # cannot load an empty skeleton.
     kpms.setup_project(
@@ -139,6 +158,12 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
     data, metadata = kpms.format_data(training, **config)
     logger.info("Fitting PCA with %d latent dimensions", latent_dim)
     pca = kpms.fit_pca(**data, **config)
+    kpms.save_pca(pca, project)
+    kpms.plot_scree(pca, project_dir=project)
+    kpms.plot_pcs(
+        pca, project_dir=project, use_bodyparts=parts, skeleton=config["skeleton"],
+        plot_n_pcs=latent_dim, interactive=False,
+    )
     return config, data, metadata, pca
 
 
@@ -181,6 +206,24 @@ def _fit_model(
     return model
 
 
+def _save_fit_metrics(kpms, project, model, data, iteration, fps, metrics):
+    from jax_moseq.utils import get_durations
+
+    states = np.asarray(model["states"]["z"])
+    mask = np.asarray(data["mask"], dtype=bool)
+    durations = get_durations(states, mask)
+    metrics.update(
+        final_iteration=iteration,
+        syllables_used=int(np.unique(states[mask[:, -states.shape[1]:]]).size),
+        median_syllable_duration_seconds=float(np.median(durations) / fps),
+    )
+    (project / "fit_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
+    kpms.plot_progress(
+        model, data, project / "model" / "checkpoint.h5", iteration,
+        project_dir=project, model_name="model", fps=fps,
+    )
+
+
 def _label_frames(kpms, model, segments, config, n_frames, stride, apply_iters, parallel, verbose):
     labels = pd.array(np.full(n_frames, -1, dtype=np.int32), dtype="Int32")
     options = {**config, "parallel_message_passing": parallel, "verbose": verbose}
@@ -205,7 +248,8 @@ def fit_syllables(
     source, *, output=None, syllable_key=SYLLABLE_KEY, session_key=SESSION_KEY,
     timestamp_key=TIMESTAMP_KEY, fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR,
     latent_dim=6, kappa=None, ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=50,
-    fit_iters=500, apply_iters=100, serial=False, verbose=False, **recording_options,
+    fit_iters=500, apply_iters=100, serial=False, verbose=False, runs_dir=None,
+    **recording_options,
 ):
     """Fit syllables and write them with the chosen frame keys to a Parquet file."""
     source = Path(source)
@@ -218,31 +262,46 @@ def fit_syllables(
         source, session_key=session_key, timestamp_key=timestamp_key,
         fps=fps, stride=stride, **recording_options,
     )
+    training_frames = sum(map(len, training.values()))
     if kappa is None:
-        kappa = sum(map(len, training.values()))
+        kappa = training_frames
         logger.debug("Defaulted full-model kappa to %d sampled training frames", kappa)
     import keypoint_moseq as kpms
 
     parallel = False if serial else None
-    with TemporaryDirectory(prefix=".kpms-", dir=output.parent) as project:
-        config, data, metadata, pca = _prepare_model(
-            kpms, project, training, parts, anterior, posterior, fps / stride, latent_dim
-        )
-        model = _fit_model(
-            kpms, project, config, data, metadata, pca, kappa=kappa,
-            ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
-            parallel=parallel, verbose=verbose,
-        )
-        del training, data, metadata, pca
-        sidecar[syllable_key] = _label_frames(
-            kpms, model, segments, config, len(sidecar), stride, apply_iters, parallel, verbose
-        )
-        temporary_output = Path(project) / output.name
+    project = _create_run_directory(output, runs_dir)
+    model_fps = fps / stride
+    config, data, metadata, pca = _prepare_model(
+        kpms, project, training, parts, anterior, posterior, model_fps, latent_dim
+    )
+    del training
+    model = _fit_model(
+        kpms, project, config, data, metadata, pca, kappa=kappa,
+        ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
+        parallel=parallel, verbose=verbose, model_name="model",
+    )
+    _save_fit_metrics(kpms, project, model, data, ar_iters + fit_iters, model_fps, {
+        "source": str(source.resolve()),
+        "syllables_output": str(output.resolve()),
+        "training_frames": training_frames,
+        "model_fps": model_fps,
+        "latent_dim": latent_dim,
+        "ar_kappa": kappa * ar_kappa_factor,
+        "kappa": kappa,
+        "ar_iterations": ar_iters,
+        "full_model_iterations": fit_iters,
+    })
+    del data, metadata, pca
+    sidecar[syllable_key] = _label_frames(
+        kpms, model, segments, config, len(sidecar), stride, apply_iters, parallel, verbose
+    )
+    with TemporaryDirectory(prefix=".kpms-output-", dir=output.parent) as staging:
+        temporary_output = Path(staging) / output.name
         sidecar.to_parquet(temporary_output, index=False)
         output.hardlink_to(temporary_output)
-        labeled = int(sidecar[syllable_key].count())
-        logger.info("Wrote %s (%s labeled, %s unlabeled rows)",
-                    output, f"{labeled:,}", f"{len(sidecar) - labeled:,}")
+    labeled = int(sidecar[syllable_key].count())
+    logger.info("Wrote %s (%s labeled, %s unlabeled rows)",
+                output, f"{labeled:,}", f"{len(sidecar) - labeled:,}")
 
     return output
 
@@ -251,7 +310,8 @@ def scan_kappa(
     source, *, output=None, kappas=SCAN_KAPPAS, target_duration=TARGET_DURATION,
     fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR, latent_dim=6,
     ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=SCAN_AR_ITERS, fit_iters=SCAN_FIT_ITERS,
-    serial=False, verbose=False, **recording_options,
+    serial=False, verbose=False, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS,
+    **recording_options,
 ):
     """Compare syllable durations across short fits using the same training poses."""
     source = Path(source)
@@ -263,7 +323,7 @@ def scan_kappa(
         raise ValueError("Provide at least two distinct, finite, positive kappa values.")
 
     frame_keys, segments, training, parts = _prepare_recordings(
-        source, fps=fps, stride=stride, **recording_options
+        source, fps=fps, stride=stride, train_seconds=train_seconds, **recording_options
     )
     del frame_keys, segments
     training_frames = sum(map(len, training.values()))
@@ -272,36 +332,37 @@ def scan_kappa(
     model_fps = fps / stride
     parallel = False if serial else None
     prefix = "kappa"
-    with TemporaryDirectory(prefix=".kpms-", dir=output.parent) as project:
-        config, data, metadata, pca = _prepare_model(
-            kpms, project, training, parts, anterior, posterior, model_fps, latent_dim
+    project = _create_run_directory(output, runs_dir)
+    config, data, metadata, pca = _prepare_model(
+        kpms, project, training, parts, anterior, posterior, model_fps, latent_dim
+    )
+    del training
+    for index, kappa in enumerate(kappas, 1):
+        logger.info("Scan candidate %d/%d: kappa %.6g", index, len(kappas), kappa)
+        _fit_model(
+            kpms, project, config, data, metadata, pca, kappa=kappa,
+            ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
+            parallel=parallel, verbose=verbose, model_name=f"{prefix}-{kappa}", save_every=5,
         )
-        del training
-        for index, kappa in enumerate(kappas, 1):
-            logger.info("Scan candidate %d/%d: kappa %.6g", index, len(kappas), kappa)
-            _fit_model(
-                kpms, project, config, data, metadata, pca, kappa=kappa,
-                ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
-                parallel=parallel, verbose=verbose, model_name=f"{prefix}-{kappa}", save_every=5,
-            )
-        figure, median_frames = kpms.plot_kappa_scan(kappas, project, prefix)
-        durations = np.asarray(median_frames) / model_fps
-        summary = pd.DataFrame({
-            "kappa": kappas,
-            "ar_kappa": np.asarray(kappas) * ar_kappa_factor,
-            "training_frames": training_frames,
-            "median_duration_frames": median_frames,
-            "median_duration_seconds": durations,
-            "target_duration_seconds": target_duration,
-            "distance_to_target_seconds": np.abs(durations - target_duration),
-        })
-        report = Path(project) / "report"
-        report.mkdir()
-        summary.sort_values("distance_to_target_seconds").to_csv(report / "summary.csv", index=False)
-        figure.savefig(report / "durations.png", dpi=160)
-        report.rename(output)
-        for kappa, duration in zip(kappas, durations):
-            logger.info("Kappa %.6g: median syllable duration %.3f s", kappa, duration)
-        logger.info("Wrote scan summary and duration plot to %s", output)
+    figure, median_frames = kpms.plot_kappa_scan(kappas, project, prefix)
+    durations = np.asarray(median_frames) / model_fps
+    summary = pd.DataFrame({
+        "kappa": kappas,
+        "ar_kappa": np.asarray(kappas) * ar_kappa_factor,
+        "training_frames": training_frames,
+        "median_duration_frames": median_frames,
+        "median_duration_seconds": durations,
+        "target_duration_seconds": target_duration,
+        "distance_to_target_seconds": np.abs(durations - target_duration),
+    })
+    report = project / "report"
+    report.mkdir()
+    summary.sort_values("distance_to_target_seconds").to_csv(report / "summary.csv", index=False)
+    figure.savefig(report / "durations.png", dpi=160)
+    with TemporaryDirectory(prefix=".kpms-output-", dir=output.parent) as staging:
+        copytree(report, Path(staging) / "report").rename(output)
+    for kappa, duration in zip(kappas, durations):
+        logger.info("Kappa %.6g: median syllable duration %.3f s", kappa, duration)
+    logger.info("Wrote scan summary and duration plot to %s", output)
 
     return output

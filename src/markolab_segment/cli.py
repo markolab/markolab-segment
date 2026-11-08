@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stdout
 import logging
+import os
 from pathlib import Path
 from time import monotonic
 
@@ -18,6 +19,7 @@ from .kpmoseq import (
     SCAN_AR_ITERS,
     SCAN_FIT_ITERS,
     SCAN_KAPPAS,
+    SCAN_TRAIN_SECONDS,
     SESSION_KEY,
     START_TIME_KEY,
     SYLLABLE_KEY,
@@ -31,6 +33,7 @@ logger = logging.getLogger(__package__)
 
 
 def _run(command, source, verbose, options):
+    os.environ.setdefault("MPLBACKEND", "Agg")
     stderr = click.get_text_stream("stderr")
     handler = logging.StreamHandler(stderr)
     handler.setFormatter(logging.Formatter(
@@ -83,8 +86,6 @@ def _recording_options(command):
                      help="Split gaps longer than this many source frame intervals."),
         click.option("--min-segment-frames", type=click.IntRange(min=4), default=MIN_SEGMENT_FRAMES,
                      help="Minimum sampled frames per segment or training clip."),
-        click.option("--train-seconds", type=click.FloatRange(min=0, min_open=True),
-                     help="Training clip length per recording half. Defaults to all usable frames."),
         click.option("--include-tail", is_flag=True, help="Include the three tail landmarks."),
         click.option("--latent-dim", type=click.IntRange(min=1), default=6,
                      help="Number of latent pose dimensions."),
@@ -92,6 +93,9 @@ def _recording_options(command):
                      default=AR_KAPPA_FACTOR, help="Multiply full-model kappa by this for the AR fit."),
         click.option("--serial", is_flag=True,
                      help="Use less GPU memory by disabling parallel message passing."),
+        click.option("--runs-dir", type=click.Path(file_okay=False, path_type=Path),
+                     help="Parent folder for PCA, checkpoints, and fit metrics. "
+                          "Defaults to _kpms beside the output."),
         click.option("--verbose/--no-verbose", default=True,
                      help="Include debug messages and Keypoint-MoSeq sampler diagnostics."),
     )
@@ -102,6 +106,8 @@ def _recording_options(command):
 
 @click.command(context_settings={"show_default": True})
 @_recording_options
+@click.option("--train-seconds", type=click.FloatRange(min=0),
+              help="Training clip length per recording half. Defaults to all usable frames.")
 @click.option("--output", type=click.Path(dir_okay=False, path_type=Path),
               help="Output Parquet path. Defaults to SOURCE_syllables.parquet beside SOURCE.")
 @click.option("--syllable-key", default=SYLLABLE_KEY, help="Syllable column name in the output.")
@@ -120,6 +126,8 @@ def cli(source, verbose, **options):
 
 @click.command(context_settings={"show_default": True})
 @_recording_options
+@click.option("--train-seconds", type=click.FloatRange(min=0), default=SCAN_TRAIN_SECONDS,
+              help="Training clip length per recording half. Use 0 for all usable frames.")
 @click.option("--output", type=click.Path(file_okay=False, path_type=Path),
               help="Report directory. Defaults to SOURCE_kappa_scan beside SOURCE.")
 @click.option("--kappa", "kappas", multiple=True, default=SCAN_KAPPAS,
