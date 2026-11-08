@@ -27,6 +27,25 @@ BODY_PARTS = (
     *POSTERIOR, *ANTERIOR, "left_ear", "right_ear",
 )
 TAIL_PARTS = ("tail_base", "tail_middle", "tail_tip")
+DEFAULT_SKELETON = (
+    ("back_bottom", "back_middle_lower"),
+    ("back_middle_lower", "back_middle_upper"),
+    ("back_middle_upper", "back_top"),
+    ("back_bottom", "left_hip"),
+    ("back_bottom", "right_hip"),
+    ("left_hip", "left_shoulder"),
+    ("right_hip", "right_shoulder"),
+    ("back_top", "left_shoulder"),
+    ("back_top", "right_shoulder"),
+    ("back_top", "left_ear"),
+    ("back_top", "right_ear"),
+    ("left_ear", "right_ear"),
+    ("left_ear", "snout"),
+    ("right_ear", "snout"),
+    ("back_bottom", "tail_base"),
+    ("tail_base", "tail_middle"),
+    ("tail_middle", "tail_tip"),
+)
 MIN_SEGMENT_FRAMES = 10
 GAP_FACTOR = 2.5
 AR_KAPPA_FACTOR = 10.0
@@ -139,20 +158,29 @@ def _prepare_recordings(
     return frames[frame_keys].copy(), segments, training, parts
 
 
-def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, latent_dim):
+def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, latent_dim,
+                   skeleton_edges=()):
     if not anterior or not posterior:
         raise ValueError("Specify at least one anterior and one posterior keypoint.")
-    missing = sorted((set(anterior) | set(posterior)) - set(parts))
+    part_names = set(parts)
+    missing = sorted((set(anterior) | set(posterior)) - part_names)
     if missing:
         raise ValueError(f"Heading keypoints missing from the bodyparts: {', '.join(missing)}")
+    missing = sorted({part for edge in skeleton_edges for part in edge} - part_names)
+    if missing:
+        raise ValueError(f"Skeleton keypoints missing from the bodyparts: {', '.join(missing)}")
+    skeleton = [list(edge) for edge in skeleton_edges]
+    if not skeleton:
+        skeleton = [list(edge) for edge in DEFAULT_SKELETON if part_names.issuperset(edge)]
+    if not skeleton:
+        # Older Keypoint-MoSeq versions cannot load an empty skeleton.
+        skeleton = [[anterior[0], posterior[0]]]
     logger.debug("Landmarks: %s; heading anchors: %s / %s", parts, anterior, posterior)
     # The run directory already exists when Keypoint-MoSeq initializes it.
-    # Use the heading anchors as a display edge, including on versions that
-    # cannot load an empty skeleton.
     kpms.setup_project(
         project, overwrite=True, bodyparts=parts, use_bodyparts=parts, fps=fps,
         anterior_bodyparts=list(anterior), posterior_bodyparts=list(posterior),
-        skeleton=[[anterior[0], posterior[0]]], latent_dim=latent_dim,
+        skeleton=skeleton, latent_dim=latent_dim,
     )
     config = kpms.load_config(project)
     data, metadata = kpms.format_data(training, **config)
@@ -162,7 +190,7 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
     kpms.plot_scree(pca, project_dir=project)
     kpms.plot_pcs(
         pca, project_dir=project, use_bodyparts=parts, skeleton=config["skeleton"],
-        plot_n_pcs=latent_dim, interactive=False,
+        plot_n_pcs=latent_dim, ncols=3, interactive=False,
     )
     return config, data, metadata, pca
 
@@ -248,7 +276,7 @@ def fit_syllables(
     source, *, output=None, syllable_key=SYLLABLE_KEY, session_key=SESSION_KEY,
     timestamp_key=TIMESTAMP_KEY, fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR,
     latent_dim=6, kappa=None, ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=50,
-    fit_iters=500, apply_iters=100, serial=False, verbose=False, runs_dir=None,
+    fit_iters=500, apply_iters=100, serial=False, verbose=False, runs_dir=None, skeleton_edges=(),
     **recording_options,
 ):
     """Fit syllables and write them with the chosen frame keys to a Parquet file."""
@@ -272,7 +300,7 @@ def fit_syllables(
     project = _create_run_directory(output, runs_dir)
     model_fps = fps / stride
     config, data, metadata, pca = _prepare_model(
-        kpms, project, training, parts, anterior, posterior, model_fps, latent_dim
+        kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges
     )
     del training
     model = _fit_model(
@@ -310,7 +338,7 @@ def scan_kappa(
     source, *, output=None, kappas=SCAN_KAPPAS, target_duration=TARGET_DURATION,
     fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR, latent_dim=6,
     ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=SCAN_AR_ITERS, fit_iters=SCAN_FIT_ITERS,
-    serial=False, verbose=False, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS,
+    serial=False, verbose=False, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS, skeleton_edges=(),
     **recording_options,
 ):
     """Compare syllable durations across short fits using the same training poses."""
@@ -334,7 +362,7 @@ def scan_kappa(
     prefix = "kappa"
     project = _create_run_directory(output, runs_dir)
     config, data, metadata, pca = _prepare_model(
-        kpms, project, training, parts, anterior, posterior, model_fps, latent_dim
+        kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges
     )
     del training
     for index, kappa in enumerate(kappas, 1):

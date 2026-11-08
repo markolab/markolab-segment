@@ -76,6 +76,8 @@ def _recording_options(command):
                      help="Front heading landmark. Repeat for multiple landmarks."),
         click.option("--posterior", "--posterior-keypoint", multiple=True, default=POSTERIOR,
                      help="Rear heading landmark. Repeat for multiple landmarks."),
+        click.option("--skeleton-edge", "skeleton_edges", type=(str, str), multiple=True,
+                     help="Landmark pair to draw. Repeat to replace the default skeleton."),
         click.option("--coordinate-template", default=COORDINATE_TEMPLATE,
                      help="3D column template with {part} and {axis} fields."),
         click.option("--fps", type=click.FloatRange(min=0, min_open=True), default=100.0,
