@@ -1,6 +1,8 @@
 """Fit a shared 3D Keypoint-MoSeq model and label the original frames."""
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from importlib import import_module
 import json
 import logging
 from pathlib import Path
@@ -53,6 +55,25 @@ SCAN_AR_ITERS = 8
 SCAN_FIT_ITERS = 30
 SCAN_TRAIN_SECONDS = 15.0
 TARGET_DURATION = 0.4
+
+
+@contextmanager
+def jax_precision(single_precision):
+    if not single_precision:
+        yield
+        return
+
+    # Keypoint-MoSeq enables float64 on import.
+    import_module("keypoint_moseq")
+    from jax import config
+
+    previous = config.read("jax_enable_x64")
+    config.update("jax_enable_x64", False)
+    try:
+        logger.info("Using single precision for JAX computations")
+        yield
+    finally:
+        config.update("jax_enable_x64", previous)
 
 
 def _create_run_directory(output, runs_dir):

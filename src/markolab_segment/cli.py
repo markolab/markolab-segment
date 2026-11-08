@@ -26,13 +26,14 @@ from .kpmoseq import (
     TARGET_DURATION,
     TIMESTAMP_KEY,
     fit_syllables,
+    jax_precision,
     scan_kappa,
 )
 
 logger = logging.getLogger(__package__)
 
 
-def _run(command, source, verbose, options):
+def _run(command, source, verbose, single_precision, options):
     os.environ.setdefault("MPLBACKEND", "Agg")
     stderr = click.get_text_stream("stderr")
     handler = logging.StreamHandler(stderr)
@@ -48,7 +49,7 @@ def _run(command, source, verbose, options):
         logger.info("%s started for %s", command.__name__, source)
         logger.debug("Options: %s", options)
         # Keypoint-MoSeq prints some diagnostics to stdout.
-        with redirect_stdout(stderr):
+        with redirect_stdout(stderr), jax_precision(single_precision):
             output = command(source, verbose=verbose, **options)
         logger.info("Finished in %.1f seconds", monotonic() - start)
     except (OSError, ValueError) as exc:
@@ -95,6 +96,8 @@ def _recording_options(command):
                      default=AR_KAPPA_FACTOR, help="Multiply full-model kappa by this for the AR fit."),
         click.option("--serial", is_flag=True,
                      help="Use less GPU memory by disabling parallel message passing."),
+        click.option("--single-precision", is_flag=True,
+                     help="Disable JAX float64 to save GPU memory. May cause numerical instability."),
         click.option("--runs-dir", type=click.Path(file_okay=False, path_type=Path),
                      help="Parent folder for timestamped runs. Defaults to _kpms beside "
                           "the fit output or scan input."),
@@ -121,9 +124,9 @@ def _recording_options(command):
               help="Additional full-model iterations.")
 @click.option("--apply-iters", type=click.IntRange(min=1), default=100,
               help="Inference iterations per segment.")
-def cli(source, verbose, **options):
+def cli(source, verbose, single_precision, **options):
     """Fit Keypoint-MoSeq to SOURCE and write frame-level syllables to Parquet."""
-    _run(fit_syllables, source, verbose, options)
+    _run(fit_syllables, source, verbose, single_precision, options)
 
 
 @click.command(context_settings={"show_default": True})
@@ -141,9 +144,9 @@ def cli(source, verbose, **options):
               help="AR initialization iterations per candidate.")
 @click.option("--fit-iters", type=click.IntRange(min=1), default=SCAN_FIT_ITERS,
               help="Additional full-model iterations per candidate.")
-def scan_cli(source, verbose, **options):
+def scan_cli(source, verbose, single_precision, **options):
     """Compare candidate kappas and report their median syllable durations."""
-    _run(scan_kappa, source, verbose, options)
+    _run(scan_kappa, source, verbose, single_precision, options)
 
 
 if __name__ == "__main__":
