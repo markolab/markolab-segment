@@ -50,6 +50,7 @@ DEFAULT_SKELETON = (
 MIN_SEGMENT_FRAMES = 10
 GAP_FACTOR = 2.5
 AR_KAPPA_FACTOR = 10.0
+APPLY_BATCH_SIZE = 4
 SCAN_KAPPAS = (1e2, 1e3, 1e4, 1e5, 1e6)
 SCAN_AR_ITERS = 8
 SCAN_FIT_ITERS = 30
@@ -274,7 +275,7 @@ def _save_fit_metrics(kpms, project, model, data, iteration, fps, metrics):
 
 def _label_frames(
     kpms, model, segments, config, n_frames, stride, apply_iters, parallel, verbose,
-    *, syllable_movies=False,
+    *, apply_batch_size=APPLY_BATCH_SIZE, syllable_movies=False,
 ):
     from jax_moseq.utils import get_durations
 
@@ -282,27 +283,33 @@ def _label_frames(
     durations = []
     movie_coordinates, movie_results = {}, {}
     options = {**config, "parallel_message_passing": parallel, "verbose": verbose}
-    logger.info("Applying model to %d segments (%d iterations each)", len(segments), apply_iters)
-    for index, (key, (pose, rows)) in enumerate(segments.items(), 1):
-        logger.debug("Segment %d/%d: %s (%d sampled frames, %d original rows)",
-                     index, len(segments), key, len(pose), len(rows))
-        coordinates = {key: pose}
+    # Group similar lengths to limit padding within a batch.
+    keys = sorted(segments, key=lambda key: len(segments[key][0]))
+    logger.info("Applying model to %d segments in batches of up to %d (%d iterations each)",
+                len(keys), apply_batch_size, apply_iters)
+    for start in range(0, len(keys), apply_batch_size):
+        batch = keys[start:start + apply_batch_size]
+        coordinates = {key: segments[key][0] for key in batch}
         data, metadata = kpms.format_data(coordinates, **config)
+        logger.info("Labeling segments %d–%d of %d (model input shape %s)",
+                    start + 1, start + len(batch), len(keys), data["Y"].shape)
         results = kpms.apply_model(
             model, data, metadata, num_iters=apply_iters, save_results=False,
             **options,
         )
-        syllables = np.asarray(results[key]["syllable"])
-        if syllables.shape != (len(pose),) or (syllables < 0).any():
-            raise ValueError(f"Unexpected syllable labels for {key}.")
-        # Count bouts within each segment so gaps and recording boundaries split bouts.
-        durations.append(get_durations(syllables))
-        labels[rows] = np.repeat(syllables, stride)[:len(rows)]
-        if syllable_movies:
-            movie_coordinates[key] = coordinates[key]
-            movie_results[key] = {
-                field: np.asarray(results[key][field]) for field in ("syllable", "centroid", "heading")
-            }
+        for key in batch:
+            pose, rows = segments[key]
+            syllables = np.asarray(results[key]["syllable"])
+            if syllables.shape != (len(pose),) or (syllables < 0).any():
+                raise ValueError(f"Unexpected syllable labels for {key}.")
+            # Count bouts within each segment so gaps and recording boundaries split bouts.
+            durations.append(get_durations(syllables))
+            labels[rows] = np.repeat(syllables, stride)[:len(rows)]
+            if syllable_movies:
+                movie_coordinates[key] = coordinates[key]
+                movie_results[key] = {
+                    field: np.asarray(results[key][field]) for field in ("syllable", "centroid", "heading")
+                }
     labels[labels == -1] = pd.NA
     return labels, np.concatenate(durations), movie_coordinates, movie_results
 
@@ -354,7 +361,7 @@ def fit_syllables(
     timestamp_key=TIMESTAMP_KEY, fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR,
     latent_dim=6, kappa=None, ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=50,
     fit_iters=500, apply_iters=100, serial=False, verbose=False, runs_dir=None, skeleton_edges=(),
-    syllable_movies=False, **recording_options,
+    apply_batch_size=APPLY_BATCH_SIZE, apply_checkpoint=None, syllable_movies=False, **recording_options,
 ):
     """Fit syllables and write them with the chosen frame keys to a Parquet file."""
     source = Path(source)
@@ -363,43 +370,64 @@ def fit_syllables(
         raise FileExistsError(f"Output already exists: {output}")
     if syllable_key in (session_key, timestamp_key):
         raise ValueError("The syllable column must be distinct from the session and timestamp columns.")
+    if apply_batch_size < 1:
+        raise ValueError("Application batch size must be at least 1.")
+    import keypoint_moseq as kpms
+
+    parallel = False if serial else None
+    model_fps = fps / stride
+    if apply_checkpoint is not None:
+        if runs_dir is not None:
+            raise ValueError("Checkpoint application writes diagnostics to the existing run directory.")
+        project = Path(apply_checkpoint)
+        metrics = json.loads((project / "fit_metrics.json").read_text())
+        if Path(metrics["source"]).resolve() != source.resolve():
+            raise ValueError("SOURCE must match the source of the completed fit.")
+        config = kpms.load_config(project)
+        if not np.isclose(model_fps, metrics["model_fps"]):
+            raise ValueError("Set --fps and --stride to match the checkpoint's model frame rate.")
+        recording_options.update(bodyparts=config["bodyparts"], include_tail=False, train_seconds=None)
+
     sidecar, segments, training, parts = _prepare_recordings(
         source, session_key=session_key, timestamp_key=timestamp_key,
         fps=fps, stride=stride, **recording_options,
     )
-    training_frames = sum(map(len, training.values()))
-    if kappa is None:
-        kappa = training_frames
-        logger.debug("Defaulted full-model kappa to %d sampled training frames", kappa)
-    import keypoint_moseq as kpms
-
-    parallel = False if serial else None
-    project = _create_run_directory(output, runs_dir)
-    model_fps = fps / stride
-    config, data, metadata, pca = _prepare_model(
-        kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges
-    )
-    del training
-    model = _fit_model(
-        kpms, project, config, data, metadata, pca, kappa=kappa,
-        ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
-        parallel=parallel, verbose=verbose, model_name="model",
-    )
-    _save_fit_metrics(kpms, project, model, data, ar_iters + fit_iters, model_fps, {
-        "source": str(source.resolve()),
-        "syllables_output": str(output.resolve()),
-        "training_frames": training_frames,
-        "model_fps": model_fps,
-        "latent_dim": latent_dim,
-        "ar_kappa": kappa * ar_kappa_factor,
-        "kappa": kappa,
-        "ar_iterations": ar_iters,
-        "full_model_iterations": fit_iters,
-    })
-    del data, metadata, pca
+    if apply_checkpoint is None:
+        training_frames = sum(map(len, training.values()))
+        if kappa is None:
+            kappa = training_frames
+            logger.debug("Defaulted full-model kappa to %d sampled training frames", kappa)
+        project = _create_run_directory(output, runs_dir)
+        config, data, metadata, pca = _prepare_model(
+            kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges
+        )
+        del training
+        model = _fit_model(
+            kpms, project, config, data, metadata, pca, kappa=kappa,
+            ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
+            parallel=parallel, verbose=verbose, model_name="model",
+        )
+        _save_fit_metrics(kpms, project, model, data, ar_iters + fit_iters, model_fps, {
+            "source": str(source.resolve()),
+            "syllables_output": str(output.resolve()),
+            "training_frames": training_frames,
+            "model_fps": model_fps,
+            "latent_dim": latent_dim,
+            "ar_kappa": kappa * ar_kappa_factor,
+            "kappa": kappa,
+            "ar_iterations": ar_iters,
+            "full_model_iterations": fit_iters,
+        })
+        del data, metadata, pca
+    else:
+        del training
+        model, _, _, iteration = kpms.load_checkpoint(project, "model")
+        if iteration != metrics["final_iteration"]:
+            raise ValueError("The checkpoint does not match the completed fit iteration.")
+        logger.info("Applying checkpoint at iteration %d from %s", iteration, project)
     labels, durations, movie_coordinates, movie_results = _label_frames(
         kpms, model, segments, config, len(sidecar), stride, apply_iters, parallel, verbose,
-        syllable_movies=syllable_movies,
+        apply_batch_size=apply_batch_size, syllable_movies=syllable_movies,
     )
     sidecar[syllable_key] = labels
     _save_syllable_quality(project, labels, durations, model_fps)
