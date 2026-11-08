@@ -86,8 +86,15 @@ def _recording_options(command):
                      help="Source sampling rate."),
         click.option("--stride", type=click.IntRange(min=1), default=3,
                      help="Use every Nth frame for the model."),
+        click.option("--skip-start-seconds", type=click.FloatRange(min=0),
+                     help="Skip this much time from the start of each recording before gap handling. "
+                          "Off by default, or inherited from the checkpoint when applying a completed fit."),
         click.option("--gap-factor", type=click.FloatRange(min=1), default=GAP_FACTOR,
                      help="Split gaps longer than this many source frame intervals."),
+        click.option("--interpolate-gap-frames", type=click.IntRange(min=0),
+                     help="Interpolate up to this many missing source frames and split longer gaps. "
+                          "A positive value overrides --gap-factor. Off by default, or inherited "
+                          "from the checkpoint when applying a completed fit."),
         click.option("--min-segment-frames", type=click.IntRange(min=4), default=MIN_SEGMENT_FRAMES,
                      help="Minimum sampled frames per segment or training clip."),
         click.option("--include-tail", is_flag=True, help="Include the three tail landmarks."),

@@ -86,14 +86,32 @@ def _create_run_directory(output, runs_dir):
     return project
 
 
+def _sample_segment(times, coordinates, stride, frame_numbers):
+    if frame_numbers is None:
+        return times[::stride], coordinates[::stride].copy(), None
+
+    frame_numbers = frame_numbers - frame_numbers[0]
+    sampled_frames = np.arange(0, frame_numbers[-1] + 1, stride)
+    sampled_times = np.interp(sampled_frames, frame_numbers, times)
+    observed = frame_numbers % stride == 0
+    label_indices = frame_numbers // stride
+    # Keep gaps on the model time grid. format_data imputes NaNs with low confidence.
+    pose = np.full((len(sampled_frames), *coordinates.shape[1:]), np.nan, dtype=coordinates.dtype)
+    pose[label_indices[observed]] = coordinates[observed]
+    return sampled_times, pose, label_indices
+
+
 def _prepare_recordings(
     source, *, bodyparts=BODY_PARTS, include_tail=False, session_key=SESSION_KEY,
     timestamp_key=TIMESTAMP_KEY, start_time_key=START_TIME_KEY,
     coordinate_template=COORDINATE_TEMPLATE, since=None, fps=100, stride=3,
     train_seconds=None, gap_factor=GAP_FACTOR, min_segment_frames=MIN_SEGMENT_FRAMES,
+    interpolate_gap_frames=0, skip_start_seconds=None,
 ):
     if train_seconds == 0:
         train_seconds = None
+    if skip_start_seconds is not None and (not np.isfinite(skip_start_seconds) or skip_start_seconds < 0):
+        raise ValueError("Warm-up trim must be a finite, nonnegative number of seconds.")
     if len(bodyparts) != len(set(bodyparts)):
         raise ValueError("Bodypart names must be unique.")
     parts = list(dict.fromkeys((*bodyparts, *(TAIL_PARTS if include_tail else ()))))
@@ -131,34 +149,56 @@ def _prepare_recordings(
     recordings = frames.groupby(session_key, sort=False)
     logger.info("Loaded %s rows across %s recordings", f"{len(frames):,}", f"{recordings.ngroups:,}")
     skipped_short = skipped_missing = 0
+    skipped_warmup = 0
+    bridged_gaps = 0
     for recording, (session, group) in enumerate(recordings):
         logger.debug("recording_%d = %s (%s rows)", recording, session, f"{len(group):,}")
         group = group.sort_values(timestamp_key)
         times = group[timestamp_key].to_numpy(dtype=float)
+        if skip_start_seconds:
+            first = times.searchsorted(times[0] + skip_start_seconds)
+            skipped_warmup += first
+            if first == len(times):
+                continue
+            group = group.iloc[first:]
+            times = times[first:]
         rows = group.index.to_numpy()
         xyz = group[columns].to_numpy(dtype=np.float32, copy=True).reshape(-1, len(parts), 3)
         xyz[~np.isfinite(xyz)] = np.nan
-        cuts = np.flatnonzero(np.diff(times) > gap_factor / fps) + 1
+        intervals = np.diff(times)
+        frame_numbers = None
+        if interpolate_gap_frames:
+            steps = np.maximum(1, np.rint(intervals * fps))
+            split = steps > interpolate_gap_frames + 1
+            steps = np.where(split, 1, steps).astype(np.intp)
+            frame_numbers = np.r_[0, np.cumsum(steps)]
+            bridged_gaps += np.count_nonzero(steps > 1)
+        else:
+            split = intervals > gap_factor / fps
+        bounds = np.r_[0, np.flatnonzero(split) + 1, len(times)]
         span = times[-1] - times[0]
         use_clips = train_seconds is not None and span > 2 * train_seconds
         if use_clips:
             clip_centers = times[0] + span * np.array([0.25, 0.75])
             half_clip = train_seconds / 2
 
-        for index, indices in enumerate(np.split(np.arange(len(group)), cuts)):
-            sampled = indices[::stride]
-            if len(sampled) < min_segment_frames:
+        for index, (start, stop) in enumerate(zip(bounds[:-1], bounds[1:])):
+            segment = slice(start, stop)
+            segment_frames = frame_numbers[segment] if frame_numbers is not None else None
+            sampled_times, pose, label_indices = _sample_segment(
+                times[segment], xyz[segment], stride, segment_frames,
+            )
+            if len(pose) < min_segment_frames:
                 skipped_short += 1
                 continue
-            pose = xyz[sampled]
             if not np.isfinite(pose).all(axis=2).any(axis=0).all():
                 skipped_missing += 1
                 continue
             key = f"recording_{recording}_segment_{index}"
-            segments[key] = (pose, rows[indices])
+            segments[key] = (pose, rows[segment], label_indices)
             if use_clips:
                 for half, center in enumerate(clip_centers):
-                    clip = pose[np.abs(times[sampled] - center) < half_clip]
+                    clip = pose[np.abs(sampled_times - center) < half_clip]
                     if len(clip) >= min_segment_frames:
                         training[f"{key}_clip_{half}"] = clip
             elif train_seconds is not None:
@@ -167,15 +207,21 @@ def _prepare_recordings(
 
     if train_seconds is None:
         # format_data replaces dictionary entries when it imputes missing points.
-        training = {key: pose for key, (pose, _) in segments.items()}
+        training = {key: pose for key, (pose, _, _) in segments.items()}
     if not training:
-        raise ValueError("No usable training data. Check frame rate, stride, and keypoint coverage.")
+        raise ValueError("No usable training data. Check warm-up trim, frame rate, stride, and keypoint coverage.")
     logger.info(
         "Prepared %d segments at %.3g Hz and %s training frames across %d sequences",
         len(segments), fps / stride, f"{sum(map(len, training.values())):,}", len(training),
     )
     logger.debug("Skipped %d short segments and %d segments missing a landmark",
                  skipped_short, skipped_missing)
+    if skip_start_seconds:
+        logger.info("Skipped %s rows in the first %.3g seconds of recordings",
+                    f"{skipped_warmup:,}", skip_start_seconds)
+    if interpolate_gap_frames:
+        logger.info("Bridged %s gaps of up to %d missing source frames",
+                    f"{bridged_gaps:,}", interpolate_gap_frames)
     return frames[frame_keys].copy(), segments, training, parts
 
 
@@ -298,13 +344,16 @@ def _label_frames(
             **options,
         )
         for key in batch:
-            pose, rows = segments[key]
+            pose, rows, label_indices = segments[key]
             syllables = np.asarray(results[key]["syllable"])
             if syllables.shape != (len(pose),) or (syllables < 0).any():
                 raise ValueError(f"Unexpected syllable labels for {key}.")
             # Count bouts within each segment so gaps and recording boundaries split bouts.
             durations.append(get_durations(syllables))
-            labels[rows] = np.repeat(syllables, stride)[:len(rows)]
+            if label_indices is None:
+                labels[rows] = np.repeat(syllables, stride)[:len(rows)]
+            else:
+                labels[rows] = syllables[label_indices]
             if syllable_movies:
                 movie_coordinates[key] = coordinates[key]
                 movie_results[key] = {
@@ -387,6 +436,9 @@ def fit_syllables(
         if not np.isclose(model_fps, metrics["model_fps"]):
             raise ValueError("Set --fps and --stride to match the checkpoint's model frame rate.")
         recording_options.update(bodyparts=config["bodyparts"], include_tail=False, train_seconds=None)
+        for option in ("interpolate_gap_frames", "skip_start_seconds"):
+            if recording_options.get(option) is None:
+                recording_options[option] = metrics.get(option, 0)
 
     sidecar, segments, training, parts = _prepare_recordings(
         source, session_key=session_key, timestamp_key=timestamp_key,
@@ -412,6 +464,8 @@ def fit_syllables(
             "syllables_output": str(output.resolve()),
             "training_frames": training_frames,
             "model_fps": model_fps,
+            "interpolate_gap_frames": recording_options.get("interpolate_gap_frames") or 0,
+            "skip_start_seconds": recording_options.get("skip_start_seconds") or 0,
             "latent_dim": latent_dim,
             "ar_kappa": kappa * ar_kappa_factor,
             "kappa": kappa,
