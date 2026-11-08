@@ -96,8 +96,8 @@ def _recording_options(command):
         click.option("--serial", is_flag=True,
                      help="Use less GPU memory by disabling parallel message passing."),
         click.option("--runs-dir", type=click.Path(file_okay=False, path_type=Path),
-                     help="Parent folder for PCA, checkpoints, and fit metrics. "
-                          "Defaults to _kpms beside the output."),
+                     help="Parent folder for timestamped runs. Defaults to _kpms beside "
+                          "the fit output or scan input."),
         click.option("--verbose/--no-verbose", default=True,
                      help="Include debug messages and Keypoint-MoSeq sampler diagnostics."),
     )
@@ -131,7 +131,7 @@ def cli(source, verbose, **options):
 @click.option("--train-seconds", type=click.FloatRange(min=0), default=SCAN_TRAIN_SECONDS,
               help="Training clip length per recording half. Use 0 for all usable frames.")
 @click.option("--output", type=click.Path(file_okay=False, path_type=Path),
-              help="Report directory. Defaults to SOURCE_kappa_scan beside SOURCE.")
+              help="Alias for --runs-dir.")
 @click.option("--kappa", "kappas", multiple=True, default=SCAN_KAPPAS,
               type=click.FloatRange(min=0, min_open=True),
               help="Full-model kappa candidate. Repeat to supply a replacement grid.")

@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
-from shutil import copytree
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -341,11 +340,12 @@ def scan_kappa(
     serial=False, verbose=False, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS, skeleton_edges=(),
     **recording_options,
 ):
-    """Compare syllable durations across short fits using the same training poses."""
+    """Compare syllable durations and return the timestamped run directory."""
     source = Path(source)
-    output = Path(output) if output is not None else source.with_name(f"{source.stem}_kappa_scan")
-    if output.exists():
-        raise FileExistsError(f"Output already exists: {output}")
+    if output is not None and runs_dir is not None:
+        raise ValueError("Specify either the runs directory or its output alias.")
+    if output is not None:
+        runs_dir = output
     kappas = sorted(set(map(float, kappas)))
     if len(kappas) < 2 or not all(np.isfinite(k) and k > 0 for k in kappas):
         raise ValueError("Provide at least two distinct, finite, positive kappa values.")
@@ -360,7 +360,7 @@ def scan_kappa(
     model_fps = fps / stride
     parallel = False if serial else None
     prefix = "kappa"
-    project = _create_run_directory(output, runs_dir)
+    project = _create_run_directory(source, runs_dir)
     config, data, metadata, pca = _prepare_model(
         kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges
     )
@@ -383,14 +383,10 @@ def scan_kappa(
         "target_duration_seconds": target_duration,
         "distance_to_target_seconds": np.abs(durations - target_duration),
     })
-    report = project / "report"
-    report.mkdir()
-    summary.sort_values("distance_to_target_seconds").to_csv(report / "summary.csv", index=False)
-    figure.savefig(report / "durations.png", dpi=160)
-    with TemporaryDirectory(prefix=".kpms-output-", dir=output.parent) as staging:
-        copytree(report, Path(staging) / "report").rename(output)
+    figure.savefig(project / "durations.png", dpi=160)
+    summary.sort_values("distance_to_target_seconds").to_csv(project / "summary.csv", index=False)
     for kappa, duration in zip(kappas, durations):
         logger.info("Kappa %.6g: median syllable duration %.3f s", kappa, duration)
-    logger.info("Wrote scan summary and duration plot to %s", output)
+    logger.info("Wrote scan summary and duration plot to %s", project)
 
-    return output
+    return project
