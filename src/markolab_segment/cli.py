@@ -51,7 +51,7 @@ def _run(command, source, verbose, single_precision, options):
         logger.debug("Options: %s", options)
         # Keypoint-MoSeq prints some diagnostics to stdout.
         with redirect_stdout(stderr), jax_precision(single_precision):
-            output = command(source, verbose=verbose, **options)
+            output = command(source, verbose=False, **options)
         logger.info("Finished in %.1f seconds", monotonic() - start)
     except (OSError, ValueError) as exc:
         logger.debug("Run failed after %.1f seconds", monotonic() - start, exc_info=True)
@@ -103,7 +103,7 @@ def _recording_options(command):
                      help="Parent folder for timestamped runs. Defaults to _kpms beside "
                           "the fit output or scan input."),
         click.option("--verbose/--no-verbose", default=True,
-                     help="Include debug messages and Keypoint-MoSeq sampler diagnostics."),
+                     help="Include CLI debug messages in addition to run progress."),
     )
     for option in reversed(options):
         command = option(command)
