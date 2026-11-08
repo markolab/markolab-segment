@@ -128,10 +128,12 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
     logger.debug("Landmarks: %s; heading anchors: %s / %s", parts, anterior, posterior)
     logger.debug("Temporary model project: %s", project)
     # TemporaryDirectory has already created this empty project directory.
+    # Use the heading anchors as a display edge, including on versions that
+    # cannot load an empty skeleton.
     kpms.setup_project(
         project, overwrite=True, bodyparts=parts, use_bodyparts=parts, fps=fps,
         anterior_bodyparts=list(anterior), posterior_bodyparts=list(posterior),
-        latent_dim=latent_dim,
+        skeleton=[[anterior[0], posterior[0]]], latent_dim=latent_dim,
     )
     config = kpms.load_config(project)
     data, metadata = kpms.format_data(training, **config)
