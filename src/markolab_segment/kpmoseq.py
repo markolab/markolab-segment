@@ -1,0 +1,304 @@
+"""Fit a shared 3D Keypoint-MoSeq model and label the original frames."""
+
+import logging
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+import pandas as pd
+from pyarrow.parquet import read_schema
+
+logger = logging.getLogger(__name__)
+
+
+SESSION_KEY = "session_uuid"
+TIMESTAMP_KEY = "timestamp"
+START_TIME_KEY = "start_time"
+SYLLABLE_KEY = "syllable"
+COORDINATE_TEMPLATE = "{part}_{axis}_mm"
+ANTERIOR = ("left_shoulder", "right_shoulder")
+POSTERIOR = ("left_hip", "right_hip")
+BODY_PARTS = (
+    "back_bottom", "back_middle_lower", "back_middle_upper", "back_top",
+    *POSTERIOR, *ANTERIOR, "left_ear", "right_ear",
+)
+TAIL_PARTS = ("tail_base", "tail_middle", "tail_tip")
+MIN_SEGMENT_FRAMES = 10
+GAP_FACTOR = 2.5
+AR_KAPPA_FACTOR = 10.0
+SCAN_KAPPAS = (1e2, 1e3, 1e4, 1e5, 1e6)
+SCAN_AR_ITERS = 8
+SCAN_FIT_ITERS = 30
+TARGET_DURATION = 0.4
+
+
+def _prepare_recordings(
+    source, *, bodyparts=BODY_PARTS, include_tail=False, session_key=SESSION_KEY,
+    timestamp_key=TIMESTAMP_KEY, start_time_key=START_TIME_KEY,
+    coordinate_template=COORDINATE_TEMPLATE, since=None, fps=100, stride=3,
+    train_seconds=None, gap_factor=GAP_FACTOR, min_segment_frames=MIN_SEGMENT_FRAMES,
+):
+    if len(bodyparts) != len(set(bodyparts)):
+        raise ValueError("Bodypart names must be unique.")
+    parts = list(dict.fromkeys((*bodyparts, *(TAIL_PARTS if include_tail else ()))))
+    frame_keys = [session_key, timestamp_key]
+    try:
+        columns = [coordinate_template.format(part=part, axis=axis)
+                   for part in parts for axis in "xyz"]
+    except (AttributeError, IndexError, KeyError, ValueError) as exc:
+        raise ValueError("Coordinate template must use the {part} and {axis} fields.") from exc
+    required = [*frame_keys, *columns]
+    if since is not None:
+        required.append(start_time_key)
+    if len(required) != len(set(required)):
+        raise ValueError("Frame keys, coordinate columns, and any date filter column must be distinct.")
+    missing = sorted(set(required) - set(read_schema(source).names))
+    if missing:
+        raise ValueError(f"Missing Parquet columns: {', '.join(missing)}")
+
+    filters = [(start_time_key, ">=", since)] if since is not None else None
+    logger.debug("Reading %d Parquet columns with filter %s", len(frame_keys) + len(columns), filters)
+    frames = pd.read_parquet(source, engine="pyarrow", columns=[*frame_keys, *columns],
+                             filters=filters).reset_index(drop=True)
+    if frames.empty:
+        raise ValueError("No rows match the recording selection.")
+    if not pd.api.types.is_numeric_dtype(frames[timestamp_key]):
+        raise ValueError(f"{timestamp_key!r} must contain timestamps in seconds.")
+    times = frames[timestamp_key].to_numpy(dtype=float, na_value=np.nan)
+    if frames[session_key].isna().any() or not np.isfinite(times).all():
+        raise ValueError(f"Each row needs a {session_key!r} value and a finite {timestamp_key!r}.")
+    if frames.duplicated(frame_keys).any():
+        raise ValueError(f"{session_key!r} and {timestamp_key!r} must uniquely identify each frame.")
+
+    segments = {}
+    training = {}
+    recordings = frames.groupby(session_key, sort=False)
+    logger.info("Loaded %s rows across %s recordings", f"{len(frames):,}", f"{recordings.ngroups:,}")
+    skipped_short = skipped_missing = 0
+    for recording, (session, group) in enumerate(recordings):
+        logger.debug("recording_%d = %s (%s rows)", recording, session, f"{len(group):,}")
+        group = group.sort_values(timestamp_key)
+        times = group[timestamp_key].to_numpy(dtype=float)
+        rows = group.index.to_numpy()
+        xyz = group[columns].to_numpy(dtype=np.float32, copy=True).reshape(-1, len(parts), 3)
+        xyz[~np.isfinite(xyz)] = np.nan
+        cuts = np.flatnonzero(np.diff(times) > gap_factor / fps) + 1
+        if train_seconds is not None:
+            span = times[-1] - times[0]
+            clip_centers = times[0] + span * np.array([0.25, 0.75])
+            half_clip = min(train_seconds, span / 2) / 2
+
+        for index, indices in enumerate(np.split(np.arange(len(group)), cuts)):
+            sampled = indices[::stride]
+            if len(sampled) < min_segment_frames:
+                skipped_short += 1
+                continue
+            pose = xyz[sampled]
+            if not np.isfinite(pose).all(axis=2).any(axis=0).all():
+                skipped_missing += 1
+                continue
+            key = f"recording_{recording}_segment_{index}"
+            segments[key] = (pose, rows[indices])
+            if train_seconds is not None:
+                for half, center in enumerate(clip_centers):
+                    clip = pose[np.abs(times[sampled] - center) < half_clip]
+                    if len(clip) >= min_segment_frames:
+                        training[f"{key}_clip_{half}"] = clip
+
+    if train_seconds is None:
+        # format_data replaces dictionary entries when it imputes missing points.
+        training = {key: pose for key, (pose, _) in segments.items()}
+    if not training:
+        raise ValueError("No usable training data. Check frame rate, stride, and keypoint coverage.")
+    logger.info(
+        "Prepared %d segments at %.3g Hz and %s training frames across %d sequences",
+        len(segments), fps / stride, f"{sum(map(len, training.values())):,}", len(training),
+    )
+    logger.debug("Skipped %d short segments and %d segments missing a landmark",
+                 skipped_short, skipped_missing)
+    return frames[frame_keys].copy(), segments, training, parts
+
+
+def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, latent_dim):
+    if not anterior or not posterior:
+        raise ValueError("Specify at least one anterior and one posterior keypoint.")
+    missing = sorted((set(anterior) | set(posterior)) - set(parts))
+    if missing:
+        raise ValueError(f"Heading keypoints missing from the bodyparts: {', '.join(missing)}")
+    logger.debug("Landmarks: %s; heading anchors: %s / %s", parts, anterior, posterior)
+    logger.debug("Temporary model project: %s", project)
+    kpms.setup_project(
+        project, bodyparts=parts, use_bodyparts=parts, fps=fps,
+        anterior_bodyparts=list(anterior), posterior_bodyparts=list(posterior),
+        latent_dim=latent_dim,
+    )
+    config = kpms.load_config(project)
+    data, metadata = kpms.format_data(training, **config)
+    logger.info("Fitting PCA with %d latent dimensions", latent_dim)
+    pca = kpms.fit_pca(**data, **config)
+    return config, data, metadata, pca
+
+
+def _fit_model(
+    kpms, project, config, data, metadata, pca, *, kappa, ar_kappa_factor,
+    ar_iters, fit_iters, parallel, verbose, model_name=None, save_every=-1,
+):
+    ar_kappa = kappa * ar_kappa_factor
+    if not all(np.isfinite(value) and value > 0 for value in (kappa, ar_kappa)):
+        raise ValueError("AR and full-model kappa must be finite and positive.")
+    model = kpms.init_model(data, metadata=metadata, pca=pca, **config)
+    model = kpms.update_hypparams(model, kappa=ar_kappa)
+    options = {
+        **config,
+        "parallel_message_passing": parallel,
+        "save_every_n_iters": save_every,
+        "generate_progress_plots": False,
+        "verbose": verbose,
+    }
+    logger.info("Starting AR fit through iteration %d (kappa %.6g)", ar_iters, ar_kappa)
+    _, name = kpms.fit_model(
+        model, data, metadata, project, model_name=model_name, ar_only=True,
+        num_iters=ar_iters, **options,
+    )
+    model, _, _, iteration = kpms.load_checkpoint(project, name)
+    if iteration != ar_iters:
+        raise ValueError(f"AR fit stopped at iteration {iteration} of {ar_iters}.")
+
+    model = kpms.update_hypparams(model, kappa=kappa)
+    last_iter = ar_iters + fit_iters
+    logger.info("Starting full-model fit through iteration %d (kappa %.6g)", last_iter, kappa)
+    kpms.fit_model(
+        model, data, metadata, project, model_name=name, start_iter=ar_iters,
+        num_iters=last_iter, **options,
+    )
+    model, _, _, iteration = kpms.load_checkpoint(project, name)
+    if iteration != last_iter:
+        raise ValueError(f"Full fit stopped at iteration {iteration} of {last_iter}.")
+    logger.info("Full-model checkpoint verified at iteration %d", iteration)
+    return model
+
+
+def _label_frames(kpms, model, segments, config, n_frames, stride, apply_iters, parallel, verbose):
+    labels = pd.array(np.full(n_frames, -1, dtype=np.int32), dtype="Int32")
+    options = {**config, "parallel_message_passing": parallel, "verbose": verbose}
+    logger.info("Applying model to %d segments (%d iterations each)", len(segments), apply_iters)
+    for index, (key, (pose, rows)) in enumerate(segments.items(), 1):
+        logger.debug("Segment %d/%d: %s (%d sampled frames, %d original rows)",
+                     index, len(segments), key, len(pose), len(rows))
+        data, metadata = kpms.format_data({key: pose}, **config)
+        results = kpms.apply_model(
+            model, data, metadata, num_iters=apply_iters, save_results=False,
+            **options,
+        )
+        syllables = np.asarray(results[key]["syllable"])
+        if syllables.shape != (len(pose),) or (syllables < 0).any():
+            raise ValueError(f"Unexpected syllable labels for {key}.")
+        labels[rows] = np.repeat(syllables, stride)[:len(rows)]
+    labels[labels == -1] = pd.NA
+    return labels
+
+
+def fit_syllables(
+    source, *, output=None, syllable_key=SYLLABLE_KEY, session_key=SESSION_KEY,
+    timestamp_key=TIMESTAMP_KEY, fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR,
+    latent_dim=6, kappa=None, ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=50,
+    fit_iters=500, apply_iters=100, serial=False, verbose=False, **recording_options,
+):
+    """Fit syllables and write them with the chosen frame keys to a Parquet file."""
+    source = Path(source)
+    output = Path(output) if output is not None else source.with_name(f"{source.stem}_syllables.parquet")
+    if output.exists():
+        raise FileExistsError(f"Output already exists: {output}")
+    if syllable_key in (session_key, timestamp_key):
+        raise ValueError("The syllable column must be distinct from the session and timestamp columns.")
+    sidecar, segments, training, parts = _prepare_recordings(
+        source, session_key=session_key, timestamp_key=timestamp_key,
+        fps=fps, stride=stride, **recording_options,
+    )
+    if kappa is None:
+        kappa = sum(map(len, training.values()))
+        logger.debug("Defaulted full-model kappa to %d sampled training frames", kappa)
+    import keypoint_moseq as kpms
+
+    parallel = False if serial else None
+    with TemporaryDirectory(prefix=".kpms-", dir=output.parent) as project:
+        config, data, metadata, pca = _prepare_model(
+            kpms, project, training, parts, anterior, posterior, fps / stride, latent_dim
+        )
+        model = _fit_model(
+            kpms, project, config, data, metadata, pca, kappa=kappa,
+            ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
+            parallel=parallel, verbose=verbose,
+        )
+        del training, data, metadata, pca
+        sidecar[syllable_key] = _label_frames(
+            kpms, model, segments, config, len(sidecar), stride, apply_iters, parallel, verbose
+        )
+        temporary_output = Path(project) / output.name
+        sidecar.to_parquet(temporary_output, index=False)
+        output.hardlink_to(temporary_output)
+        labeled = int(sidecar[syllable_key].count())
+        logger.info("Wrote %s (%s labeled, %s unlabeled rows)",
+                    output, f"{labeled:,}", f"{len(sidecar) - labeled:,}")
+
+    return output
+
+
+def scan_kappa(
+    source, *, output=None, kappas=SCAN_KAPPAS, target_duration=TARGET_DURATION,
+    fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR, latent_dim=6,
+    ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=SCAN_AR_ITERS, fit_iters=SCAN_FIT_ITERS,
+    serial=False, verbose=False, **recording_options,
+):
+    """Compare syllable durations across short fits using the same training poses."""
+    source = Path(source)
+    output = Path(output) if output is not None else source.with_name(f"{source.stem}_kappa_scan")
+    if output.exists():
+        raise FileExistsError(f"Output already exists: {output}")
+    kappas = sorted(set(map(float, kappas)))
+    if len(kappas) < 2 or not all(np.isfinite(k) and k > 0 for k in kappas):
+        raise ValueError("Provide at least two distinct, finite, positive kappa values.")
+
+    frame_keys, segments, training, parts = _prepare_recordings(
+        source, fps=fps, stride=stride, **recording_options
+    )
+    del frame_keys, segments
+    training_frames = sum(map(len, training.values()))
+    import keypoint_moseq as kpms
+
+    model_fps = fps / stride
+    parallel = False if serial else None
+    prefix = "kappa"
+    with TemporaryDirectory(prefix=".kpms-", dir=output.parent) as project:
+        config, data, metadata, pca = _prepare_model(
+            kpms, project, training, parts, anterior, posterior, model_fps, latent_dim
+        )
+        del training
+        for index, kappa in enumerate(kappas, 1):
+            logger.info("Scan candidate %d/%d: kappa %.6g", index, len(kappas), kappa)
+            _fit_model(
+                kpms, project, config, data, metadata, pca, kappa=kappa,
+                ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
+                parallel=parallel, verbose=verbose, model_name=f"{prefix}-{kappa}", save_every=5,
+            )
+        figure, median_frames = kpms.plot_kappa_scan(kappas, project, prefix)
+        durations = np.asarray(median_frames) / model_fps
+        summary = pd.DataFrame({
+            "kappa": kappas,
+            "ar_kappa": np.asarray(kappas) * ar_kappa_factor,
+            "training_frames": training_frames,
+            "median_duration_frames": median_frames,
+            "median_duration_seconds": durations,
+            "target_duration_seconds": target_duration,
+            "distance_to_target_seconds": np.abs(durations - target_duration),
+        })
+        report = Path(project) / "report"
+        report.mkdir()
+        summary.sort_values("distance_to_target_seconds").to_csv(report / "summary.csv", index=False)
+        figure.savefig(report / "durations.png", dpi=160)
+        report.rename(output)
+        for kappa, duration in zip(kappas, durations):
+            logger.info("Kappa %.6g: median syllable duration %.3f s", kappa, duration)
+        logger.info("Wrote scan summary and duration plot to %s", output)
+
+    return output

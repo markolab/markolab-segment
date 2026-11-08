@@ -1,0 +1,140 @@
+"""Command-line interface for fitting Keypoint-MoSeq."""
+
+from contextlib import redirect_stdout
+import logging
+from pathlib import Path
+from time import monotonic
+
+import click
+
+from .kpmoseq import (
+    ANTERIOR,
+    AR_KAPPA_FACTOR,
+    BODY_PARTS,
+    COORDINATE_TEMPLATE,
+    GAP_FACTOR,
+    MIN_SEGMENT_FRAMES,
+    POSTERIOR,
+    SCAN_AR_ITERS,
+    SCAN_FIT_ITERS,
+    SCAN_KAPPAS,
+    SESSION_KEY,
+    START_TIME_KEY,
+    SYLLABLE_KEY,
+    TARGET_DURATION,
+    TIMESTAMP_KEY,
+    fit_syllables,
+    scan_kappa,
+)
+
+logger = logging.getLogger(__package__)
+
+
+def _run(command, source, verbose, options):
+    stderr = click.get_text_stream("stderr")
+    handler = logging.StreamHandler(stderr)
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+    ))
+    previous_level, previous_propagate = logger.level, logger.propagate
+    logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+    logger.propagate = False
+    logger.addHandler(handler)
+    start = monotonic()
+    try:
+        logger.info("%s started for %s", command.__name__, source)
+        logger.debug("Options: %s", options)
+        # Keypoint-MoSeq prints some diagnostics to stdout.
+        with redirect_stdout(stderr):
+            output = command(source, verbose=verbose, **options)
+        logger.info("Finished in %.1f seconds", monotonic() - start)
+    except (OSError, ValueError) as exc:
+        logger.debug("Run failed after %.1f seconds", monotonic() - start, exc_info=True)
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
+        logger.propagate = previous_propagate
+    click.echo(output)
+
+
+def _recording_options(command):
+    """Add the input and model options shared by fitting and scanning."""
+    options = (
+        click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path)),
+        click.option("--session-key", default=SESSION_KEY, help="Column identifying each recording."),
+        click.option("--timestamp-key", default=TIMESTAMP_KEY, help="Frame time column in seconds."),
+        click.option("--start-time-key", default=START_TIME_KEY, help="Date column used by --since."),
+        click.option("--since", type=click.DateTime(formats=["%Y-%m-%d"]),
+                     help="Earliest recording date, inclusive."),
+        click.option("--bodypart", "bodyparts", multiple=True, default=BODY_PARTS,
+                     help="Landmark to fit. Repeat to supply a replacement list."),
+        click.option("--anterior", "--anterior-keypoint", multiple=True, default=ANTERIOR,
+                     help="Front heading landmark. Repeat for multiple landmarks."),
+        click.option("--posterior", "--posterior-keypoint", multiple=True, default=POSTERIOR,
+                     help="Rear heading landmark. Repeat for multiple landmarks."),
+        click.option("--coordinate-template", default=COORDINATE_TEMPLATE,
+                     help="3D column template with {part} and {axis} fields."),
+        click.option("--fps", type=click.FloatRange(min=0, min_open=True), default=100.0,
+                     help="Source sampling rate."),
+        click.option("--stride", type=click.IntRange(min=1), default=3,
+                     help="Use every Nth frame for the model."),
+        click.option("--gap-factor", type=click.FloatRange(min=1), default=GAP_FACTOR,
+                     help="Split gaps longer than this many source frame intervals."),
+        click.option("--min-segment-frames", type=click.IntRange(min=4), default=MIN_SEGMENT_FRAMES,
+                     help="Minimum sampled frames per segment or training clip."),
+        click.option("--train-seconds", type=click.FloatRange(min=0, min_open=True),
+                     help="Training clip length per recording half. Defaults to all usable frames."),
+        click.option("--include-tail", is_flag=True, help="Include the three tail landmarks."),
+        click.option("--latent-dim", type=click.IntRange(min=1), default=6,
+                     help="Number of latent pose dimensions."),
+        click.option("--ar-kappa-factor", type=click.FloatRange(min=0, min_open=True),
+                     default=AR_KAPPA_FACTOR, help="Multiply full-model kappa by this for the AR fit."),
+        click.option("--serial", is_flag=True,
+                     help="Use less GPU memory by disabling parallel message passing."),
+        click.option("--verbose/--no-verbose", default=True,
+                     help="Include debug messages and Keypoint-MoSeq sampler diagnostics."),
+    )
+    for option in reversed(options):
+        command = option(command)
+    return command
+
+
+@click.command(context_settings={"show_default": True})
+@_recording_options
+@click.option("--output", type=click.Path(dir_okay=False, path_type=Path),
+              help="Output Parquet path. Defaults to SOURCE_syllables.parquet beside SOURCE.")
+@click.option("--syllable-key", default=SYLLABLE_KEY, help="Syllable column name in the output.")
+@click.option("--kappa", type=click.FloatRange(min=0, min_open=True),
+              help="Full-model stickiness. Defaults to the number of sampled training frames.")
+@click.option("--ar-iters", type=click.IntRange(min=1), default=50,
+              help="AR initialization iterations.")
+@click.option("--fit-iters", type=click.IntRange(min=1), default=500,
+              help="Additional full-model iterations.")
+@click.option("--apply-iters", type=click.IntRange(min=1), default=100,
+              help="Inference iterations per segment.")
+def cli(source, verbose, **options):
+    """Fit Keypoint-MoSeq to SOURCE and write frame-level syllables to Parquet."""
+    _run(fit_syllables, source, verbose, options)
+
+
+@click.command(context_settings={"show_default": True})
+@_recording_options
+@click.option("--output", type=click.Path(file_okay=False, path_type=Path),
+              help="Report directory. Defaults to SOURCE_kappa_scan beside SOURCE.")
+@click.option("--kappa", "kappas", multiple=True, default=SCAN_KAPPAS,
+              type=click.FloatRange(min=0, min_open=True),
+              help="Full-model kappa candidate. Repeat to supply a replacement grid.")
+@click.option("--target-duration", type=click.FloatRange(min=0, min_open=True),
+              default=TARGET_DURATION, help="Target median syllable duration in seconds.")
+@click.option("--ar-iters", type=click.IntRange(min=1), default=SCAN_AR_ITERS,
+              help="AR initialization iterations per candidate.")
+@click.option("--fit-iters", type=click.IntRange(min=1), default=SCAN_FIT_ITERS,
+              help="Additional full-model iterations per candidate.")
+def scan_cli(source, verbose, **options):
+    """Compare candidate kappas and report their median syllable durations."""
+    _run(scan_kappa, source, verbose, options)
+
+
+if __name__ == "__main__":
+    cli()

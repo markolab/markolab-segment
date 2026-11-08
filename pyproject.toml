@@ -4,20 +4,25 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "markolab_cli"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 version = "0.0.1"
 description = "Markolab behavioral segmentation utilities"
 dependencies = [
-	"click",
-	"tqdm",
-	"markovids@git+https://github.com/markolab/markolab-segment.git"
+    "click>=8",
+    "keypoint-moseq>=0.8",
+    "numpy",
+    "pandas",
+    "pyarrow",
 ]
+
+[project.optional-dependencies]
+cuda = ["keypoint-moseq[cuda]>=0.8"]
 
 [project.scripts]
 markolab-cli = "markolab_segment.cli:cli"
+markolab-kappa-scan = "markolab_segment.cli:scan_cli"
 
-
-# [tool.setuptools.packages.find]
-# where = ["src"]
+[tool.setuptools.packages.find]
+where = ["src"]
 
 
