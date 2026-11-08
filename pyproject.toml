@@ -19,8 +19,8 @@ dependencies = [
 cuda = ["keypoint-moseq[cuda]>=0.8"]
 
 [project.scripts]
-markolab-cli = "markolab_segment.cli:cli"
-markolab-kappa-scan = "markolab_segment.cli:scan_cli"
+markolab-segment = "markolab_segment.cli:cli"
+markolab-segment-kappa-scan = "markolab_segment.cli:scan_cli"
 
 [tool.setuptools.packages.find]
 where = ["src"]
