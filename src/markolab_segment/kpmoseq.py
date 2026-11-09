@@ -8,6 +8,7 @@ import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -50,6 +51,7 @@ DEFAULT_SKELETON = (
     ("tail_middle", "tail_tip"),
 )
 MIN_SEGMENT_FRAMES = 10
+NAN_WARNING_THRESHOLD = 0.10
 GAP_FACTOR = 2.5
 AR_KAPPA_FACTOR = 10.0
 APPLY_BATCH_SIZE = 4
@@ -260,8 +262,20 @@ def _save_pca_scree(pca, project):
     logger.info("Cumulative PCA variance: %s", ", ".join(cutoffs))
 
 
+def _warn_missing_keypoints(training, parts, threshold):
+    if not 0 <= threshold <= 1:
+        raise ValueError("NaN warning threshold must be between 0 and 1.")
+    for key, pose in training.items():
+        missing = (~np.isfinite(pose).all(axis=-1)).mean(axis=0)
+        flagged = [f"{part} ({fraction:.1%})" for part, fraction in zip(parts, missing)
+                   if fraction > threshold]
+        if flagged:
+            logger.warning("Training clip %s has missing keypoints above %.1f%%: %s",
+                           key, 100 * threshold, ", ".join(flagged))
+
+
 def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, latent_dim,
-                   skeleton_edges=()):
+                   skeleton_edges=(), *, nan_warning_threshold=NAN_WARNING_THRESHOLD):
     if not anterior or not posterior:
         raise ValueError("Specify at least one anterior and one posterior keypoint.")
     part_names = set(parts)
@@ -285,6 +299,7 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
         skeleton=skeleton, latent_dim=latent_dim,
     )
     config = kpms.load_config(project)
+    _warn_missing_keypoints(training, parts, nan_warning_threshold)
     data, metadata = kpms.format_data(training, **config)
     logger.info("Fitting pose PCA")
     pca = kpms.fit_pca(**data, **config)
@@ -300,6 +315,7 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
 def check_pca(
     source, *, fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR,
     latent_dim=6, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS, skeleton_edges=(),
+    nan_warning_threshold=NAN_WARNING_THRESHOLD,
     **recording_options,
 ):
     """Save PCA diagnostics for the selected training data."""
@@ -312,8 +328,22 @@ def check_pca(
 
     project = _create_run_directory(source, runs_dir)
     _prepare_model(kpms, project, training, parts, anterior, posterior, fps / stride,
-                   latent_dim, skeleton_edges)
+                   latent_dim, skeleton_edges, nan_warning_threshold=nan_warning_threshold)
     return project
+
+
+@contextmanager
+def _report_sampler_nans(stage, kappa):
+    warning_prefix = "Early termination of fitting: NaNs encountered"
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=rf"\s*{warning_prefix}\b", category=UserWarning)
+        try:
+            yield
+        except UserWarning as exc:
+            if not str(exc).lstrip().startswith(warning_prefix):
+                raise
+            logger.warning("%s at kappa %.6g: %s", stage, kappa, str(exc).strip())
+            raise ValueError(f"{stage} stopped because the sampler encountered NaNs (kappa {kappa:.6g}).") from exc
 
 
 def _fit_model(
@@ -333,10 +363,11 @@ def _fit_model(
         "verbose": verbose,
     }
     logger.info("Starting AR fit through iteration %d (kappa %.6g)", ar_iters, ar_kappa)
-    _, name = kpms.fit_model(
-        model, data, metadata, project, model_name=model_name, ar_only=True,
-        num_iters=ar_iters, **options,
-    )
+    with _report_sampler_nans("AR fit", ar_kappa):
+        _, name = kpms.fit_model(
+            model, data, metadata, project, model_name=model_name, ar_only=True,
+            num_iters=ar_iters, **options,
+        )
     model, _, _, iteration = kpms.load_checkpoint(project, name)
     if iteration != ar_iters:
         raise ValueError(f"AR fit stopped at iteration {iteration} of {ar_iters}.")
@@ -344,10 +375,11 @@ def _fit_model(
     model = kpms.update_hypparams(model, kappa=kappa)
     last_iter = ar_iters + fit_iters
     logger.info("Starting full-model fit through iteration %d (kappa %.6g)", last_iter, kappa)
-    kpms.fit_model(
-        model, data, metadata, project, model_name=name, start_iter=ar_iters,
-        num_iters=last_iter, **options,
-    )
+    with _report_sampler_nans("Full-model fit", kappa):
+        kpms.fit_model(
+            model, data, metadata, project, model_name=name, start_iter=ar_iters,
+            num_iters=last_iter, **options,
+        )
     model, _, _, iteration = kpms.load_checkpoint(project, name)
     if iteration != last_iter:
         raise ValueError(f"Full fit stopped at iteration {iteration} of {last_iter}.")
@@ -514,7 +546,8 @@ def fit_syllables(
     latent_dim=6, kappa=None, ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=50,
     fit_iters=500, apply_iters=100, serial=False, verbose=False, runs_dir=None, skeleton_edges=(),
     apply_batch_size=APPLY_BATCH_SIZE, apply_checkpoint=None, apply_serial=None,
-    syllable_movies=False, syllable_movie_grid=SYLLABLE_MOVIE_GRID, **recording_options,
+    syllable_movies=False, syllable_movie_grid=SYLLABLE_MOVIE_GRID,
+    nan_warning_threshold=NAN_WARNING_THRESHOLD, **recording_options,
 ):
     """Fit syllables and write them with the chosen frame keys to a Parquet file."""
     source = Path(source)
@@ -556,7 +589,8 @@ def fit_syllables(
             logger.debug("Defaulted full-model kappa to %d sampled training frames", kappa)
         project = _create_run_directory(output, runs_dir)
         config, data, metadata, pca = _prepare_model(
-            kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges
+            kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges,
+            nan_warning_threshold=nan_warning_threshold,
         )
         del training
         model = _fit_model(
@@ -610,7 +644,7 @@ def scan_kappa(
     fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR, latent_dim=6,
     ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=SCAN_AR_ITERS, fit_iters=SCAN_FIT_ITERS,
     serial=False, verbose=False, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS, skeleton_edges=(),
-    **recording_options,
+    nan_warning_threshold=NAN_WARNING_THRESHOLD, **recording_options,
 ):
     """Compare syllable durations and return the timestamped run directory."""
     source = Path(source)
@@ -634,7 +668,8 @@ def scan_kappa(
     prefix = "kappa"
     project = _create_run_directory(source, runs_dir)
     config, data, metadata, pca = _prepare_model(
-        kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges
+        kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges,
+        nan_warning_threshold=nan_warning_threshold,
     )
     del training
     for index, kappa in enumerate(kappas, 1):

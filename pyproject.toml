@@ -19,6 +19,11 @@ dependencies = [
 cuda = ["keypoint-moseq[cuda]>=0.8"]
 
 [project.scripts]
+markolab-segment-train-kpms = "markolab_segment.cli:cli"
+markolab-segment-kappa-scan-kpms = "markolab_segment.cli:scan_cli"
+markolab-segment-pca-kpms = "markolab_segment.cli:pca_cli"
+
+# Compatibility aliases for existing scripts.
 markolab-segment = "markolab_segment.cli:cli"
 markolab-segment-kappa-scan = "markolab_segment.cli:scan_cli"
 markolab-segment-pca = "markolab_segment.cli:pca_cli"
