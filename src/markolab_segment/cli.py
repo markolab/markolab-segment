@@ -134,6 +134,8 @@ def _recording_options(command):
               help="Inference iterations per segment.")
 @click.option("--apply-batch-size", type=click.IntRange(min=1), default=APPLY_BATCH_SIZE,
               help="Number of segments to label together. Lower this if GPU memory is limited.")
+@click.option("--apply-serial/--apply-parallel", default=None,
+              help="Set message passing for labeling only. By default, follows --serial.")
 @click.option("--apply-checkpoint", type=click.Path(exists=True, file_okay=False, path_type=Path),
               help="Label SOURCE from a completed run directory without refitting.")
 @click.option("--syllable-movies", is_flag=True,

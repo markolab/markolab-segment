@@ -23,10 +23,11 @@ SYLLABLE_KEY = "syllable"
 COORDINATE_TEMPLATE = "{part}_{axis}_mm"
 ANTERIOR = ("left_shoulder", "right_shoulder")
 POSTERIOR = ("left_hip", "right_hip")
-BODY_PARTS = (
+TORSO_PARTS = (
     "back_bottom", "back_middle_lower", "back_middle_upper", "back_top",
-    *POSTERIOR, *ANTERIOR, "left_ear", "right_ear",
+    *POSTERIOR, *ANTERIOR,
 )
+BODY_PARTS = (*TORSO_PARTS, "left_ear", "right_ear")
 TAIL_PARTS = ("tail_base", "tail_middle", "tail_tip")
 DEFAULT_SKELETON = (
     ("back_bottom", "back_middle_lower"),
@@ -392,17 +393,66 @@ def _save_syllable_quality(project, labels, durations, fps):
 
 
 def _save_syllable_movies(kpms, project, coordinates, results, config, fps):
-    movie_dir = project / "syllable_movies"
-    for view, dimensions in (("top", [0, 1]), ("side", [0, 2])):
-        output_dir = movie_dir / view
+    rows, cols = 2, 3
+    before, after = round(0.25 * fps), max(1, round(0.75 * fps))
+    instances = kpms.get_syllable_instances(
+        {key: result["syllable"] for key, result in results.items()},
+        before_onset_frames=before, after_onset_frames=after,
+        min_instance_duration_frames=max(1, round(0.1 * fps)), min_frequency=0.005,
+        min_instances=rows * cols,
+    )
+    if not instances:
+        logger.warning("No syllables have enough instances for grid movies.")
+        return
+
+    bodyparts = config["use_bodyparts"]
+    torso = [index for index, part in enumerate(bodyparts) if part in TORSO_PARTS]
+    edges = kpms.get_edges(bodyparts, config["skeleton"])
+    rng = np.random.default_rng(0)
+    movies = {}
+    for syllable, candidates in instances.items():
+        bouts, poses, centers = [], {}, {}
+        for tile, index in enumerate(rng.choice(len(candidates), rows * cols, replace=False)):
+            key, start, end = candidates[index]
+            clip = slice(start - before, start + after)
+            result = results[key]
+            poses[tile], centers[tile] = _align_movie_bout(
+                coordinates[key][clip], result["centroid"][clip], torso,
+                before, result["heading"][start],
+            )
+            bouts.append((tile, before, before + end - start))
+        movies[syllable] = (bouts, poses, centers)
+
+    # Use a shared scale for both views and all syllables.
+    extents = [np.nanmax(np.abs(pose)) for _, poses, _ in movies.values() for pose in poses.values()]
+    window_size = max(16, int(np.ceil(np.percentile(extents, 95) * 2.2 / 16)) * 16)
+    headings = {tile: np.zeros(before + after) for tile in range(rows * cols)}
+    for view, axes in (("top", [0, 1]), ("side", [0, 2])):
+        output_dir = project / "syllable_movies" / view
+        output_dir.mkdir(parents=True, exist_ok=True)
         logger.info("Rendering %s-view syllable movies to %s", view, output_dir)
-        kpms.generate_grid_movies(
-            results, output_dir=output_dir, coordinates=coordinates.copy(),
-            bodyparts=config["bodyparts"], use_bodyparts=config["use_bodyparts"],
-            skeleton=config["skeleton"], fps=fps, use_dims=dimensions, keypoints_only=True,
-            rows=2, cols=3, before_onset_sec=0.25, after_onset_sec=0.75,
-            sampling_options={"mode": "random"},
-        )
+        for syllable, (bouts, poses, centers) in movies.items():
+            frames = kpms.grid_movie(
+                bouts, rows, cols, video_paths=None, video_frame_indexes=None,
+                coordinates={tile: pose[..., axes] for tile, pose in poses.items()},
+                centroids={tile: center[..., axes] for tile, center in centers.items()},
+                headings=headings, window_size=window_size, scaled_window_size=192,
+                before_onset_frames=before, after_onset_frames=after,
+                edges=edges, overlay_keypoints=True,
+            )
+            kpms.write_video_clip(frames, str(output_dir / f"syllable{syllable}.mp4"), fps=fps)
+
+
+def _align_movie_bout(pose, model_center, torso, onset, heading):
+    center = model_center
+    if torso:
+        torso_center = pose[:, torso].mean(axis=1)
+        center = np.where(np.isfinite(torso_center).all(axis=1, keepdims=True), torso_center, center)
+    cosine, sine = np.cos(heading), np.sin(heading)
+    # Apply the same onset rotation and screen-space height flip to skeleton and marker.
+    transform = np.array([[cosine, sine, 0], [-sine, cosine, 0], [0, 0, -1]])
+    origin = center[onset]
+    return (pose - origin) @ transform.T, (center - origin) @ transform.T
 
 
 def fit_syllables(
@@ -410,7 +460,8 @@ def fit_syllables(
     timestamp_key=TIMESTAMP_KEY, fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR,
     latent_dim=6, kappa=None, ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=50,
     fit_iters=500, apply_iters=100, serial=False, verbose=False, runs_dir=None, skeleton_edges=(),
-    apply_batch_size=APPLY_BATCH_SIZE, apply_checkpoint=None, syllable_movies=False, **recording_options,
+    apply_batch_size=APPLY_BATCH_SIZE, apply_checkpoint=None, apply_serial=None,
+    syllable_movies=False, **recording_options,
 ):
     """Fit syllables and write them with the chosen frame keys to a Parquet file."""
     source = Path(source)
@@ -424,6 +475,7 @@ def fit_syllables(
     import keypoint_moseq as kpms
 
     parallel = False if serial else None
+    apply_parallel = parallel if apply_serial is None else not apply_serial
     model_fps = fps / stride
     if apply_checkpoint is not None:
         if runs_dir is not None:
@@ -480,7 +532,7 @@ def fit_syllables(
             raise ValueError("The checkpoint does not match the completed fit iteration.")
         logger.info("Applying checkpoint at iteration %d from %s", iteration, project)
     labels, durations, movie_coordinates, movie_results = _label_frames(
-        kpms, model, segments, config, len(sidecar), stride, apply_iters, parallel, verbose,
+        kpms, model, segments, config, len(sidecar), stride, apply_iters, apply_parallel, verbose,
         apply_batch_size=apply_batch_size, syllable_movies=syllable_movies,
     )
     sidecar[syllable_key] = labels
