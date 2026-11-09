@@ -20,6 +20,7 @@ SESSION_KEY = "session_uuid"
 TIMESTAMP_KEY = "timestamp"
 START_TIME_KEY = "start_time"
 SYLLABLE_KEY = "syllable"
+SYLLABLE_MOVIE_GRID = (2, 3)
 COORDINATE_TEMPLATE = "{part}_{axis}_mm"
 ANTERIOR = ("left_shoulder", "right_shoulder")
 POSTERIOR = ("left_hip", "right_hip")
@@ -226,6 +227,39 @@ def _prepare_recordings(
     return frames[frame_keys].copy(), segments, training, parts
 
 
+def _save_pca_scree(pca, project):
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import MaxNLocator
+
+    variance = 100 * np.asarray(pca.explained_variance_ratio_)
+    cumulative = np.cumsum(variance)
+    components = np.arange(1, len(variance) + 1)
+    fig, (scree, total) = plt.subplots(1, 2, figsize=(10, 4), sharex=True)
+    try:
+        scree.bar(components, variance)
+        scree.set(xlabel="PC number", ylabel="Variance explained (%)", title="Variance per PC")
+        scree.xaxis.set_major_locator(MaxNLocator(integer=True))
+        total.plot(components, cumulative, marker=".")
+        total.set(xlabel="Number of PCs", ylabel="Variance explained (%)",
+                  title="Cumulative variance", ylim=(0, 103))
+        cutoffs = []
+        for target in (80, 90, 95):
+            total.axhline(target, color="0.75", linestyle=":", linewidth=0.8)
+            index = np.searchsorted(cumulative, target - 1e-10)
+            if index < len(components):
+                total.scatter(components[index], cumulative[index], zorder=3)
+                cutoffs.append(f"{target}%: {components[index]} PCs")
+            else:
+                cutoffs.append(f"{target}%: not reached")
+        total.text(0.97, 0.06, "\n".join(cutoffs), transform=total.transAxes,
+                   ha="right", va="bottom", bbox={"facecolor": "white", "edgecolor": "0.85"})
+        fig.tight_layout()
+        fig.savefig(project / "pca_scree.pdf")
+    finally:
+        plt.close(fig)
+    logger.info("Cumulative PCA variance: %s", ", ".join(cutoffs))
+
+
 def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, latent_dim,
                    skeleton_edges=()):
     if not anterior or not posterior:
@@ -252,15 +286,34 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
     )
     config = kpms.load_config(project)
     data, metadata = kpms.format_data(training, **config)
-    logger.info("Fitting PCA with %d latent dimensions", latent_dim)
+    logger.info("Fitting pose PCA")
     pca = kpms.fit_pca(**data, **config)
     kpms.save_pca(pca, project)
-    kpms.plot_scree(pca, project_dir=project)
+    _save_pca_scree(pca, project)
     kpms.plot_pcs(
         pca, project_dir=project, use_bodyparts=parts, skeleton=config["skeleton"],
-        plot_n_pcs=latent_dim, ncols=3, interactive=False,
+        plot_n_pcs=min(max(10, latent_dim), pca.components_.shape[0]), ncols=3, interactive=False,
     )
     return config, data, metadata, pca
+
+
+def check_pca(
+    source, *, fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR,
+    latent_dim=6, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS, skeleton_edges=(),
+    **recording_options,
+):
+    """Save PCA diagnostics for the selected training data."""
+    source = Path(source)
+    frame_keys, segments, training, parts = _prepare_recordings(
+        source, fps=fps, stride=stride, train_seconds=train_seconds, **recording_options,
+    )
+    del frame_keys, segments
+    import keypoint_moseq as kpms
+
+    project = _create_run_directory(source, runs_dir)
+    _prepare_model(kpms, project, training, parts, anterior, posterior, fps / stride,
+                   latent_dim, skeleton_edges)
+    return project
 
 
 def _fit_model(
@@ -392,8 +445,8 @@ def _save_syllable_quality(project, labels, durations, fps):
     logger.info("Wrote syllable quality plots to %s", project / "syllable_quality.png")
 
 
-def _save_syllable_movies(kpms, project, coordinates, results, config, fps):
-    rows, cols = 2, 3
+def _save_syllable_movies(kpms, project, coordinates, results, config, fps, grid=SYLLABLE_MOVIE_GRID):
+    rows, cols = grid
     before, after = round(0.25 * fps), max(1, round(0.75 * fps))
     instances = kpms.get_syllable_instances(
         {key: result["syllable"] for key, result in results.items()},
@@ -461,7 +514,7 @@ def fit_syllables(
     latent_dim=6, kappa=None, ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=50,
     fit_iters=500, apply_iters=100, serial=False, verbose=False, runs_dir=None, skeleton_edges=(),
     apply_batch_size=APPLY_BATCH_SIZE, apply_checkpoint=None, apply_serial=None,
-    syllable_movies=False, **recording_options,
+    syllable_movies=False, syllable_movie_grid=SYLLABLE_MOVIE_GRID, **recording_options,
 ):
     """Fit syllables and write them with the chosen frame keys to a Parquet file."""
     source = Path(source)
@@ -545,7 +598,9 @@ def fit_syllables(
     logger.info("Wrote %s (%s labeled, %s unlabeled rows)",
                 output, f"{labeled:,}", f"{len(sidecar) - labeled:,}")
     if syllable_movies:
-        _save_syllable_movies(kpms, project, movie_coordinates, movie_results, config, model_fps)
+        _save_syllable_movies(
+            kpms, project, movie_coordinates, movie_results, config, model_fps, syllable_movie_grid,
+        )
 
     return output
 

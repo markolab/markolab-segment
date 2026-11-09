@@ -24,8 +24,10 @@ from .kpmoseq import (
     SESSION_KEY,
     START_TIME_KEY,
     SYLLABLE_KEY,
+    SYLLABLE_MOVIE_GRID,
     TARGET_DURATION,
     TIMESTAMP_KEY,
+    check_pca,
     fit_syllables,
     jax_precision,
     scan_kappa,
@@ -51,7 +53,7 @@ def _run(command, source, verbose, single_precision, options):
         logger.debug("Options: %s", options)
         # Keypoint-MoSeq prints some diagnostics to stdout.
         with redirect_stdout(stderr), jax_precision(single_precision):
-            output = command(source, verbose=False, **options)
+            output = command(source, **options)
         logger.info("Finished in %.1f seconds", monotonic() - start)
     except (OSError, ValueError) as exc:
         logger.debug("Run failed after %.1f seconds", monotonic() - start, exc_info=True)
@@ -64,7 +66,7 @@ def _run(command, source, verbose, single_precision, options):
 
 
 def _recording_options(command):
-    """Add the input and model options shared by fitting and scanning."""
+    """Add the input and pose options shared by all commands."""
     options = (
         click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path)),
         click.option("--session-key", default=SESSION_KEY, help="Column identifying each recording."),
@@ -100,15 +102,11 @@ def _recording_options(command):
         click.option("--include-tail", is_flag=True, help="Include the three tail landmarks."),
         click.option("--latent-dim", type=click.IntRange(min=1), default=6,
                      help="Number of latent pose dimensions."),
-        click.option("--ar-kappa-factor", type=click.FloatRange(min=0, min_open=True),
-                     default=AR_KAPPA_FACTOR, help="Multiply full-model kappa by this for the AR fit."),
-        click.option("--serial", is_flag=True,
-                     help="Use less GPU memory by disabling parallel message passing."),
         click.option("--single-precision", is_flag=True,
                      help="Disable JAX float64 to save GPU memory. May cause numerical instability."),
         click.option("--runs-dir", type=click.Path(file_okay=False, path_type=Path),
                      help="Parent folder for timestamped runs. Defaults to _kpms beside "
-                          "the fit output or scan input."),
+                          "the fit output or input parquet."),
         click.option("--verbose/--no-verbose", default=True,
                      help="Include CLI debug messages in addition to run progress."),
     )
@@ -117,8 +115,17 @@ def _recording_options(command):
     return command
 
 
+def _sampler_options(command):
+    command = click.option("--serial", is_flag=True,
+                           help="Use less GPU memory by disabling parallel message passing.")(command)
+    return click.option("--ar-kappa-factor", type=click.FloatRange(min=0, min_open=True),
+                        default=AR_KAPPA_FACTOR,
+                        help="Multiply full-model kappa by this for the AR fit.")(command)
+
+
 @click.command(context_settings={"show_default": True})
 @_recording_options
+@_sampler_options
 @click.option("--train-seconds", type=click.FloatRange(min=0),
               help="Training clip length per recording half. Defaults to all usable frames.")
 @click.option("--output", type=click.Path(dir_okay=False, path_type=Path),
@@ -140,6 +147,9 @@ def _recording_options(command):
               help="Label SOURCE from a completed run directory without refitting.")
 @click.option("--syllable-movies", is_flag=True,
               help="Save top-down and side-view grid movies of example syllable bouts.")
+@click.option("--syllable-movie-grid", type=(click.IntRange(min=1), click.IntRange(min=1)),
+              default=SYLLABLE_MOVIE_GRID, metavar="ROWS COLS",
+              help="Grid dimensions for --syllable-movies. Each tile is one example bout.")
 def cli(source, verbose, single_precision, **options):
     """Fit Keypoint-MoSeq to SOURCE and write frame-level syllables to Parquet."""
     _run(fit_syllables, source, verbose, single_precision, options)
@@ -147,6 +157,7 @@ def cli(source, verbose, single_precision, **options):
 
 @click.command(context_settings={"show_default": True})
 @_recording_options
+@_sampler_options
 @click.option("--train-seconds", type=click.FloatRange(min=0), default=SCAN_TRAIN_SECONDS,
               help="Training clip length per recording half. Use 0 for all usable frames.")
 @click.option("--output", type=click.Path(file_okay=False, path_type=Path),
@@ -163,6 +174,15 @@ def cli(source, verbose, single_precision, **options):
 def scan_cli(source, verbose, single_precision, **options):
     """Compare candidate kappas and report their median syllable durations."""
     _run(scan_kappa, source, verbose, single_precision, options)
+
+
+@click.command(context_settings={"show_default": True})
+@_recording_options
+@click.option("--train-seconds", type=click.FloatRange(min=0), default=SCAN_TRAIN_SECONDS,
+              help="Training clip length per recording half. Use 0 for all usable frames.")
+def pca_cli(source, verbose, single_precision, **options):
+    """Inspect pose PCA and cumulative variance before fitting syllables."""
+    _run(check_pca, source, verbose, single_precision, options)
 
 
 if __name__ == "__main__":
