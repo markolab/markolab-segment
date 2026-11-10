@@ -81,8 +81,8 @@ def jax_precision(single_precision):
         config.update("jax_enable_x64", previous)
 
 
-def _create_run_directory(output, runs_dir):
-    root = Path(runs_dir) if runs_dir is not None else output.parent / "_kpms"
+def _create_run_directory(anchor, runs_dir):
+    root = Path(runs_dir) if runs_dir is not None else anchor.parent / "_kpms"
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     project = root / f"{timestamp}-{uuid4()}"
     project.mkdir(parents=True)
@@ -551,8 +551,10 @@ def fit_syllables(
 ):
     """Fit syllables and write them with the chosen frame keys to a Parquet file."""
     source = Path(source)
-    output = Path(output) if output is not None else source.with_name(f"{source.stem}_syllables.parquet")
-    if output.exists():
+    output = Path(output) if output is not None else None
+    if output is None and apply_checkpoint is not None:
+        output = Path(apply_checkpoint) / "syllables.parquet"
+    if output is not None and output.exists():
         raise FileExistsError(f"Output already exists: {output}")
     if syllable_key in (session_key, timestamp_key):
         raise ValueError("The syllable column must be distinct from the session and timestamp columns.")
@@ -587,7 +589,9 @@ def fit_syllables(
         if kappa is None:
             kappa = training_frames
             logger.debug("Defaulted full-model kappa to %d sampled training frames", kappa)
-        project = _create_run_directory(output, runs_dir)
+        project = _create_run_directory(output if output is not None else source, runs_dir)
+        if output is None:
+            output = project / "syllables.parquet"
         config, data, metadata, pca = _prepare_model(
             kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges,
             nan_warning_threshold=nan_warning_threshold,

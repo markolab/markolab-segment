@@ -133,7 +133,7 @@ def _sampler_options(command):
 @click.option("--train-seconds", type=click.FloatRange(min=0),
               help="Training clip length per recording half. Defaults to all usable frames.")
 @click.option("--output", type=click.Path(dir_okay=False, path_type=Path),
-              help="Output Parquet path. Defaults to SOURCE_syllables.parquet beside SOURCE.")
+              help="Output Parquet path. Defaults to syllables.parquet in the model run directory.")
 @click.option("--syllable-key", default=SYLLABLE_KEY, help="Syllable column name in the output.")
 @click.option("--kappa", type=click.FloatRange(min=0, min_open=True),
               help="Full-model stickiness. Defaults to the number of sampled training frames.")
