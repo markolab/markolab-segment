@@ -24,10 +24,13 @@ from .kpmoseq import (
     SCAN_TRAIN_SECONDS,
     SESSION_KEY,
     START_TIME_KEY,
+    SUBJECT_KEY,
     SYLLABLE_KEY,
     SYLLABLE_MOVIE_GRID,
     TARGET_DURATION,
     TIMESTAMP_KEY,
+    TREATMENT_KEY,
+    VEHICLE_LABEL,
     check_pca,
     fit_syllables,
     jax_precision,
@@ -85,6 +88,16 @@ def _recording_options(command):
                      help="Landmark pair to draw. Repeat to replace the default skeleton."),
         click.option("--coordinate-template", default=COORDINATE_TEMPLATE,
                      help="3D column template with {part} and {axis} fields."),
+        click.option("--size-normalize", is_flag=True,
+                     help="Scale each mouse to the cohort median using its VEH shoulder and hip widths."),
+        click.option("--subject-key", default=SUBJECT_KEY,
+                     help="Mouse identity column for size normalization."),
+        click.option("--treatment-key", default=TREATMENT_KEY,
+                     help="Treatment column for size normalization."),
+        click.option("--vehicle-label", default=VEHICLE_LABEL,
+                     help="Vehicle treatment value for size normalization (case-insensitive)."),
+        click.option("--exclude-subject", "exclude_subjects", multiple=True,
+                     help="Leave this mouse out of a size-normalized fit and unlabeled. Repeat as needed."),
         click.option("--fps", type=click.FloatRange(min=0, min_open=True), default=100.0,
                      help="Source sampling rate."),
         click.option("--stride", type=click.IntRange(min=1), default=3,
@@ -120,11 +133,13 @@ def _recording_options(command):
 
 
 def _sampler_options(command):
+    command = click.option("--ar-only", is_flag=True,
+                           help="Use the AR-HMM for fitting and labeling.")(command)
     command = click.option("--serial", is_flag=True,
                            help="Use less GPU memory by disabling parallel message passing.")(command)
     return click.option("--ar-kappa-factor", type=click.FloatRange(min=0, min_open=True),
                         default=AR_KAPPA_FACTOR,
-                        help="Multiply full-model kappa by this for the AR fit.")(command)
+                        help="Multiply SLDS kappa by this for AR initialization.")(command)
 
 
 @click.command(context_settings={"show_default": True})
@@ -136,13 +151,13 @@ def _sampler_options(command):
               help="Output Parquet path. Defaults to syllables.parquet in the model run directory.")
 @click.option("--syllable-key", default=SYLLABLE_KEY, help="Syllable column name in the output.")
 @click.option("--kappa", type=click.FloatRange(min=0, min_open=True),
-              help="Full-model stickiness. Defaults to the number of sampled training frames.")
+              help="Stickiness for the final model. Defaults to the number of sampled training frames.")
 @click.option("--ar-iters", type=click.IntRange(min=1), default=50,
-              help="AR initialization iterations.")
+              help="AR fitting iterations.")
 @click.option("--fit-iters", type=click.IntRange(min=1), default=500,
               help="Additional full-model iterations.")
 @click.option("--apply-iters", type=click.IntRange(min=1), default=100,
-              help="Inference iterations per segment.")
+              help="Inference iterations per segment for the full SLDS. AR-only uses one iteration.")
 @click.option("--apply-batch-size", type=click.IntRange(min=1), default=APPLY_BATCH_SIZE,
               help="Number of segments to label together. Lower this if GPU memory is limited.")
 @click.option("--apply-serial/--apply-parallel", default=None,
@@ -168,11 +183,11 @@ def cli(source, verbose, single_precision, **options):
               help="Alias for --runs-dir.")
 @click.option("--kappa", "kappas", multiple=True, default=SCAN_KAPPAS,
               type=click.FloatRange(min=0, min_open=True),
-              help="Full-model kappa candidate. Repeat to supply a replacement grid.")
+              help="Final-model kappa candidate. Repeat to supply a replacement grid.")
 @click.option("--target-duration", type=click.FloatRange(min=0, min_open=True),
               default=TARGET_DURATION, help="Target median syllable duration in seconds.")
 @click.option("--ar-iters", type=click.IntRange(min=1), default=SCAN_AR_ITERS,
-              help="AR initialization iterations per candidate.")
+              help="AR fitting iterations per candidate.")
 @click.option("--fit-iters", type=click.IntRange(min=1), default=SCAN_FIT_ITERS,
               help="Additional full-model iterations per candidate.")
 def scan_cli(source, verbose, single_precision, **options):

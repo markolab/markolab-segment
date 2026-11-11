@@ -1,5 +1,6 @@
 """Fit a shared 3D Keypoint-MoSeq model and label the original frames."""
 
+from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from importlib import import_module
@@ -20,6 +21,9 @@ logger = logging.getLogger(__name__)
 SESSION_KEY = "session_uuid"
 TIMESTAMP_KEY = "timestamp"
 START_TIME_KEY = "start_time"
+SUBJECT_KEY = "subject"
+TREATMENT_KEY = "session"
+VEHICLE_LABEL = "veh"
 SYLLABLE_KEY = "syllable"
 SYLLABLE_MOVIE_GRID = (2, 3)
 COORDINATE_TEMPLATE = "{part}_{axis}_mm"
@@ -105,12 +109,56 @@ def _sample_segment(times, coordinates, stride, frame_numbers):
     return sampled_times, pose, label_indices
 
 
+def _recording_values(recordings, key):
+    values = recordings[key]
+    first = values.first()
+    if first.isna().any() or values.nunique(dropna=False).ne(1).any():
+        raise ValueError(f"Each recording needs one nonmissing {key!r} value for size normalization.")
+    return first.astype(str).to_dict()
+
+
+def _vehicle_size_factors(frames, recordings, subjects, treatments, vehicle_label,
+                          width_columns, timestamp_key, skip_start_seconds):
+    widths_by_mouse = defaultdict(list)
+    width_indices = frames.columns.get_indexer(width_columns)
+    vehicle_label_key = vehicle_label.strip().casefold()
+    for session, indices in recordings.indices.items():
+        if session not in subjects or treatments[session].strip().casefold() != vehicle_label_key:
+            continue
+        if skip_start_seconds:
+            times = frames[timestamp_key].iloc[indices].to_numpy(dtype=float)
+            indices = indices[times >= times.min() + skip_start_seconds]
+        coordinates = frames.iloc[indices, width_indices].to_numpy(dtype=float).reshape(-1, 2, 2, 3)
+        widths = np.linalg.norm(coordinates[:, :, 0] - coordinates[:, :, 1], axis=-1)
+        widths_by_mouse[subjects[session]].append(widths)
+
+    body_sizes = {}
+    missing = []
+    for mouse in sorted(set(subjects.values())):
+        samples = widths_by_mouse.get(mouse)
+        if samples:
+            widths = np.concatenate(samples)
+            valid = np.isfinite(widths) & (widths > 0)
+            if valid.any(axis=0).all():
+                body_sizes[mouse] = float(np.mean(np.nanmedian(np.where(valid, widths, np.nan), axis=0)))
+                continue
+        missing.append(mouse)
+    if missing:
+        raise ValueError(f"Size normalization needs valid shoulder and hip widths in "
+                         f"{vehicle_label!r} recordings for: {', '.join(missing)}. "
+                         "Use --exclude-subject to leave a mouse unlabeled.")
+    reference = float(np.median(list(body_sizes.values())))
+    return {mouse: reference / size for mouse, size in body_sizes.items()}
+
+
 def _prepare_recordings(
     source, *, bodyparts=BODY_PARTS, include_tail=False, session_key=SESSION_KEY,
     timestamp_key=TIMESTAMP_KEY, start_time_key=START_TIME_KEY,
     coordinate_template=COORDINATE_TEMPLATE, since=None, fps=100, stride=3,
     train_seconds=None, gap_factor=GAP_FACTOR, min_segment_frames=MIN_SEGMENT_FRAMES,
     interpolate_gap_frames=0, skip_start_seconds=None,
+    size_normalize=False, subject_key=SUBJECT_KEY, treatment_key=TREATMENT_KEY,
+    vehicle_label=VEHICLE_LABEL, size_factors=None, exclude_subjects=(),
 ):
     if train_seconds == 0:
         train_seconds = None
@@ -118,25 +166,36 @@ def _prepare_recordings(
         raise ValueError("Warm-up trim must be a finite, nonnegative number of seconds.")
     if len(bodyparts) != len(set(bodyparts)):
         raise ValueError("Bodypart names must be unique.")
+    if exclude_subjects and not size_normalize:
+        raise ValueError("--exclude-subject requires --size-normalize.")
     parts = list(dict.fromkeys((*bodyparts, *(TAIL_PARTS if include_tail else ()))))
     frame_keys = [session_key, timestamp_key]
     try:
         columns = [coordinate_template.format(part=part, axis=axis)
                    for part in parts for axis in "xyz"]
+        if size_normalize and size_factors is None:
+            width_columns = [coordinate_template.format(part=part, axis=axis)
+                             for part in (*ANTERIOR, *POSTERIOR) for axis in "xyz"]
     except (AttributeError, IndexError, KeyError, ValueError) as exc:
         raise ValueError("Coordinate template must use the {part} and {axis} fields.") from exc
-    required = [*frame_keys, *columns]
+    read_columns = [*frame_keys, *columns]
+    if size_normalize:
+        read_columns.append(subject_key)
+        if size_factors is None:
+            read_columns.append(treatment_key)
+            read_columns.extend(name for name in width_columns if name not in columns)
+    required = read_columns.copy()
     if since is not None:
         required.append(start_time_key)
     if len(required) != len(set(required)):
-        raise ValueError("Frame keys, coordinate columns, and any date filter column must be distinct.")
+        raise ValueError("Frame keys, coordinate columns, and metadata columns must be distinct.")
     missing = sorted(set(required) - set(read_schema(source).names))
     if missing:
         raise ValueError(f"Missing Parquet columns: {', '.join(missing)}")
 
     filters = [(start_time_key, ">=", since)] if since is not None else None
-    logger.debug("Reading %d Parquet columns with filter %s", len(frame_keys) + len(columns), filters)
-    frames = pd.read_parquet(source, engine="pyarrow", columns=[*frame_keys, *columns],
+    logger.debug("Reading %d Parquet columns with filter %s", len(read_columns), filters)
+    frames = pd.read_parquet(source, engine="pyarrow", columns=read_columns,
                              filters=filters).reset_index(drop=True)
     if frames.empty:
         raise ValueError("No rows match the recording selection.")
@@ -152,10 +211,40 @@ def _prepare_recordings(
     training = {}
     recordings = frames.groupby(session_key, sort=False)
     logger.info("Loaded %s rows across %s recordings", f"{len(frames):,}", f"{recordings.ngroups:,}")
+    size_normalization = None
+    excluded_sessions = set()
+    if size_normalize:
+        subjects = _recording_values(recordings, subject_key)
+        for session, mouse in list(subjects.items()):
+            if mouse in exclude_subjects:
+                excluded_sessions.add(session)
+                del subjects[session]
+        if not subjects:
+            raise ValueError("No mice remain after --exclude-subject.")
+        if excluded_sessions:
+            logger.info("Excluding %d recordings for --exclude-subject %s",
+                        len(excluded_sessions), ", ".join(exclude_subjects))
+        if size_factors is None:
+            treatments = _recording_values(recordings, treatment_key)
+            size_factors = _vehicle_size_factors(
+                frames, recordings, subjects, treatments, vehicle_label,
+                width_columns, timestamp_key, skip_start_seconds,
+            )
+        missing = sorted(set(subjects.values()) - size_factors.keys())
+        if missing:
+            raise ValueError(f"The checkpoint has no size factors for: {', '.join(missing)}")
+        size_normalization = {
+            "subject_key": subject_key, "treatment_key": treatment_key,
+            "vehicle_label": vehicle_label, "size_factors": size_factors,
+            "exclude_subjects": list(exclude_subjects),
+        }
+        logger.info("Using per-mouse size factors for %d mice", len(set(subjects.values())))
     skipped_short = skipped_missing = 0
     skipped_warmup = 0
     bridged_gaps = 0
     for recording, (session, group) in enumerate(recordings):
+        if session in excluded_sessions:
+            continue
         logger.debug("recording_%d = %s (%s rows)", recording, session, f"{len(group):,}")
         group = group.sort_values(timestamp_key)
         times = group[timestamp_key].to_numpy(dtype=float)
@@ -169,6 +258,14 @@ def _prepare_recordings(
         rows = group.index.to_numpy()
         xyz = group[columns].to_numpy(dtype=np.float32, copy=True).reshape(-1, len(parts), 3)
         xyz[~np.isfinite(xyz)] = np.nan
+        if size_normalize:
+            # Keep the frame centroid while scaling the landmark offsets.
+            center = np.nansum(xyz, axis=1, keepdims=True)
+            count = np.isfinite(xyz).sum(axis=1, keepdims=True)
+            np.divide(center, count, out=center, where=count > 0)
+            xyz -= center
+            xyz *= size_factors[subjects[session]]
+            xyz += center
         intervals = np.diff(times)
         frame_numbers = None
         if interpolate_gap_frames:
@@ -226,7 +323,7 @@ def _prepare_recordings(
     if interpolate_gap_frames:
         logger.info("Bridged %s gaps of up to %d missing source frames",
                     f"{bridged_gaps:,}", interpolate_gap_frames)
-    return frames[frame_keys].copy(), segments, training, parts
+    return frames[frame_keys].copy(), segments, training, parts, size_normalization
 
 
 def _save_pca_scree(pca, project):
@@ -320,7 +417,7 @@ def check_pca(
 ):
     """Save PCA diagnostics for the selected training data."""
     source = Path(source)
-    frame_keys, segments, training, parts = _prepare_recordings(
+    frame_keys, segments, training, parts, _ = _prepare_recordings(
         source, fps=fps, stride=stride, train_seconds=train_seconds, **recording_options,
     )
     del frame_keys, segments
@@ -348,9 +445,9 @@ def _report_sampler_nans(stage, kappa):
 
 def _fit_model(
     kpms, project, config, data, metadata, pca, *, kappa, ar_kappa_factor,
-    ar_iters, fit_iters, parallel, verbose, model_name=None, save_every=-1,
+    ar_iters, fit_iters, parallel, verbose, ar_only=False, model_name=None, save_every=-1,
 ):
-    ar_kappa = kappa * ar_kappa_factor
+    ar_kappa = kappa if ar_only else kappa * ar_kappa_factor
     if not all(np.isfinite(value) and value > 0 for value in (kappa, ar_kappa)):
         raise ValueError("AR and full-model kappa must be finite and positive.")
     model = kpms.init_model(data, metadata=metadata, pca=pca, **config)
@@ -371,6 +468,8 @@ def _fit_model(
     model, _, _, iteration = kpms.load_checkpoint(project, name)
     if iteration != ar_iters:
         raise ValueError(f"AR fit stopped at iteration {iteration} of {ar_iters}.")
+    if ar_only:
+        return model
 
     model = kpms.update_hypparams(model, kappa=kappa)
     last_iter = ar_iters + fit_iters
@@ -407,7 +506,7 @@ def _save_fit_metrics(kpms, project, model, data, iteration, fps, metrics):
 
 def _label_frames(
     kpms, model, segments, config, n_frames, stride, apply_iters, parallel, verbose,
-    *, apply_batch_size=APPLY_BATCH_SIZE, syllable_movies=False,
+    *, apply_batch_size=APPLY_BATCH_SIZE, syllable_movies=False, ar_only=False,
 ):
     from jax_moseq.utils import get_durations
 
@@ -415,6 +514,8 @@ def _label_frames(
     durations = []
     movie_coordinates, movie_results = {}, {}
     options = {**config, "parallel_message_passing": parallel, "verbose": verbose}
+    if ar_only:
+        apply_iters = 1
     # Group similar lengths to limit padding within a batch.
     keys = sorted(segments, key=lambda key: len(segments[key][0]))
     logger.info("Applying model to %d segments in batches of up to %d (%d iterations each)",
@@ -427,7 +528,7 @@ def _label_frames(
                     start + 1, start + len(batch), len(keys), data["Y"].shape)
         results = kpms.apply_model(
             model, data, metadata, num_iters=apply_iters, save_results=False,
-            **options,
+            ar_only=ar_only, **options,
         )
         for key in batch:
             pose, rows, label_indices = segments[key]
@@ -547,7 +648,7 @@ def fit_syllables(
     fit_iters=500, apply_iters=100, serial=False, verbose=False, runs_dir=None, skeleton_edges=(),
     apply_batch_size=APPLY_BATCH_SIZE, apply_checkpoint=None, apply_serial=None,
     syllable_movies=False, syllable_movie_grid=SYLLABLE_MOVIE_GRID,
-    nan_warning_threshold=NAN_WARNING_THRESHOLD, **recording_options,
+    nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False, **recording_options,
 ):
     """Fit syllables and write them with the chosen frame keys to a Parquet file."""
     source = Path(source)
@@ -575,12 +676,22 @@ def fit_syllables(
         config = kpms.load_config(project)
         if not np.isclose(model_fps, metrics["model_fps"]):
             raise ValueError("Set --fps and --stride to match the checkpoint's model frame rate.")
+        if ar_only and not metrics.get("ar_only", False):
+            raise ValueError("--ar-only requires an AR-only checkpoint.")
+        ar_only = metrics.get("ar_only", False)
+        normalization = metrics.get("size_normalization")
+        if normalization is not None:
+            recording_options.update(normalization, size_normalize=True)
+            if recording_options.get("since") is None and metrics.get("since") is not None:
+                recording_options["since"] = datetime.fromisoformat(metrics["since"])
+        elif recording_options.get("size_normalize"):
+            raise ValueError("--size-normalize requires a size-normalized checkpoint.")
         recording_options.update(bodyparts=config["bodyparts"], include_tail=False, train_seconds=None)
         for option in ("interpolate_gap_frames", "skip_start_seconds"):
             if recording_options.get(option) is None:
                 recording_options[option] = metrics.get(option, 0)
 
-    sidecar, segments, training, parts = _prepare_recordings(
+    sidecar, segments, training, parts, normalization = _prepare_recordings(
         source, session_key=session_key, timestamp_key=timestamp_key,
         fps=fps, stride=stride, **recording_options,
     )
@@ -588,7 +699,7 @@ def fit_syllables(
         training_frames = sum(map(len, training.values()))
         if kappa is None:
             kappa = training_frames
-            logger.debug("Defaulted full-model kappa to %d sampled training frames", kappa)
+            logger.debug("Defaulted kappa to %d sampled training frames", kappa)
         project = _create_run_directory(output if output is not None else source, runs_dir)
         if output is None:
             output = project / "syllables.parquet"
@@ -600,9 +711,11 @@ def fit_syllables(
         model = _fit_model(
             kpms, project, config, data, metadata, pca, kappa=kappa,
             ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
-            parallel=parallel, verbose=verbose, model_name="model",
+            parallel=parallel, verbose=verbose, ar_only=ar_only, model_name="model",
         )
-        _save_fit_metrics(kpms, project, model, data, ar_iters + fit_iters, model_fps, {
+        full_iters = 0 if ar_only else fit_iters
+        since = recording_options.get("since")
+        _save_fit_metrics(kpms, project, model, data, ar_iters + full_iters, model_fps, {
             "source": str(source.resolve()),
             "syllables_output": str(output.resolve()),
             "training_frames": training_frames,
@@ -610,10 +723,13 @@ def fit_syllables(
             "interpolate_gap_frames": recording_options.get("interpolate_gap_frames") or 0,
             "skip_start_seconds": recording_options.get("skip_start_seconds") or 0,
             "latent_dim": latent_dim,
-            "ar_kappa": kappa * ar_kappa_factor,
+            "ar_kappa": kappa if ar_only else kappa * ar_kappa_factor,
             "kappa": kappa,
             "ar_iterations": ar_iters,
-            "full_model_iterations": fit_iters,
+            "full_model_iterations": full_iters,
+            "ar_only": ar_only,
+            "size_normalization": normalization,
+            "since": pd.Timestamp(since).isoformat() if since is not None else None,
         })
         del data, metadata, pca
     else:
@@ -624,7 +740,7 @@ def fit_syllables(
         logger.info("Applying checkpoint at iteration %d from %s", iteration, project)
     labels, durations, movie_coordinates, movie_results = _label_frames(
         kpms, model, segments, config, len(sidecar), stride, apply_iters, apply_parallel, verbose,
-        apply_batch_size=apply_batch_size, syllable_movies=syllable_movies,
+        apply_batch_size=apply_batch_size, syllable_movies=syllable_movies, ar_only=ar_only,
     )
     sidecar[syllable_key] = labels
     _save_syllable_quality(project, labels, durations, model_fps)
@@ -648,7 +764,7 @@ def scan_kappa(
     fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR, latent_dim=6,
     ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=SCAN_AR_ITERS, fit_iters=SCAN_FIT_ITERS,
     serial=False, verbose=False, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS, skeleton_edges=(),
-    nan_warning_threshold=NAN_WARNING_THRESHOLD, **recording_options,
+    nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False, **recording_options,
 ):
     """Compare syllable durations and return the timestamped run directory."""
     source = Path(source)
@@ -660,7 +776,7 @@ def scan_kappa(
     if len(kappas) < 2 or not all(np.isfinite(k) and k > 0 for k in kappas):
         raise ValueError("Provide at least two distinct, finite, positive kappa values.")
 
-    frame_keys, segments, training, parts = _prepare_recordings(
+    frame_keys, segments, training, parts, _ = _prepare_recordings(
         source, fps=fps, stride=stride, train_seconds=train_seconds, **recording_options
     )
     del frame_keys, segments
@@ -681,13 +797,15 @@ def scan_kappa(
         _fit_model(
             kpms, project, config, data, metadata, pca, kappa=kappa,
             ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
-            parallel=parallel, verbose=verbose, model_name=f"{prefix}-{kappa}", save_every=5,
+            parallel=parallel, verbose=verbose, ar_only=ar_only,
+            model_name=f"{prefix}-{kappa}", save_every=5,
         )
     figure, median_frames = kpms.plot_kappa_scan(kappas, project, prefix)
     durations = np.asarray(median_frames) / model_fps
     summary = pd.DataFrame({
         "kappa": kappas,
-        "ar_kappa": np.asarray(kappas) * ar_kappa_factor,
+        "ar_only": ar_only,
+        "ar_kappa": np.asarray(kappas) * (1 if ar_only else ar_kappa_factor),
         "training_frames": training_frames,
         "median_duration_frames": median_frames,
         "median_duration_seconds": durations,
