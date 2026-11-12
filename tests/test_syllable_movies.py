@@ -72,6 +72,50 @@ class SyllableMovieTests(unittest.TestCase):
             km._save_syllable_movies(kpms, Path("unused"), {}, {}, {}, 20)
         kpms.grid_movie.assert_not_called()
 
+    def test_display_tail_cannot_change_torso_center_or_heading(self):
+        body = np.array([[[0., 1., 10.], [0., -1., 10.],
+                          [5., 1., 10.], [5., -1., 10.]]])
+        body = np.repeat(body, 20, axis=0)
+        tail = np.full((20, 3, 3), 10000.)
+        tail[:, 1] = np.nan
+        options = dict(torso=list(range(4)), onset=5, heading=np.pi / 2,
+                       anterior=[2, 3], posterior=[0, 1])
+        aligned, centers = km._align_movie_bout(body, np.zeros((20, 3)), **options)
+        with_tail, tail_centers = km._align_movie_bout(
+            np.concatenate([body, tail], axis=1), np.zeros((20, 3)), **options,
+        )
+        np.testing.assert_equal(with_tail[:, :4], aligned)
+        np.testing.assert_equal(tail_centers, centers)
+        # The torso points along +x despite the unrelated supplied model heading.
+        self.assertGreater(aligned[5, 2, 0] - aligned[5, 0, 0], 0)
+        self.assertAlmostEqual(aligned[5, 2, 1] - aligned[5, 0, 1], 0)
+
+    def test_display_tail_edges_and_missing_coordinates(self):
+        parts = list(km.TORSO_PARTS[:4])
+        display_parts = [*parts, *km.TAIL_PARTS]
+        config = {"use_bodyparts": parts, "skeleton": [[parts[0], parts[1]]]}
+        pose = np.arange(64 * len(display_parts) * 3, dtype=float).reshape(64, len(display_parts), 3)
+        pose[:, -1] = np.nan
+        results = {"r": {"syllable": np.zeros(64, dtype=int),
+                         "centroid": np.zeros((64, 3)), "heading": np.zeros(64)}}
+        kpms = Mock()
+        kpms.get_syllable_instances.return_value = {0: [("r", 10, 20)]}
+        kpms.get_edges.return_value = []
+        kpms.grid_movie.return_value = np.zeros((20, 2, 2, 3), dtype=np.uint8)
+        with TemporaryDirectory() as directory:
+            km._save_syllable_movies(kpms, Path(directory), {"r": pose}, results,
+                                     config, 20, bodyparts=display_parts)
+        names, skeleton = kpms.get_edges.call_args.args
+        self.assertEqual(names, display_parts)
+        self.assertIn(["back_bottom", "tail_base"], skeleton)
+        self.assertIn(["tail_base", "tail_middle"], skeleton)
+        self.assertIn(["tail_middle", "tail_tip"], skeleton)
+        self.assertEqual(config, {"use_bodyparts": parts, "skeleton": [[parts[0], parts[1]]]})
+        for call in kpms.grid_movie.call_args_list:
+            shown = call.kwargs["coordinates"][0]
+            self.assertEqual(shown.shape, (20, len(display_parts), 2))
+            self.assertTrue(np.isnan(shown[:, -1]).all())
+
 
 if __name__ == "__main__":
     unittest.main()

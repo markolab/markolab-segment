@@ -9,6 +9,7 @@ from time import monotonic
 import click
 
 from .kpmoseq import (
+    ADDED_NOISE_LEVEL,
     ANTERIOR,
     APPLY_BATCH_SIZE,
     AR_KAPPA_FACTOR,
@@ -35,6 +36,7 @@ from .kpmoseq import (
     TIMESTAMP_KEY,
     TREATMENT_KEY,
     VEHICLE_LABEL,
+    calibrate_noise,
     check_pca,
     fit_syllables,
     jax_precision,
@@ -73,8 +75,8 @@ def _run(command, source, verbose, single_precision, options):
     click.echo(output)
 
 
-def _recording_options(command):
-    """Add the input and pose options shared by all commands."""
+def _data_options(command):
+    """Add recording selection and coordinate options shared by all commands."""
     options = (
         click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path)),
         click.option("--session-key", default=SESSION_KEY, help="Column identifying each recording."),
@@ -84,12 +86,6 @@ def _recording_options(command):
                      help="Earliest recording date, inclusive."),
         click.option("--bodypart", "bodyparts", multiple=True, default=BODY_PARTS,
                      help="Landmark to fit. Repeat to supply a replacement list."),
-        click.option("--anterior", "--anterior-keypoint", multiple=True, default=ANTERIOR,
-                     help="Front heading landmark. Repeat for multiple landmarks."),
-        click.option("--posterior", "--posterior-keypoint", multiple=True, default=POSTERIOR,
-                     help="Rear heading landmark. Repeat for multiple landmarks."),
-        click.option("--skeleton-edge", "skeleton_edges", type=(str, str), multiple=True,
-                     help="Landmark pair to draw. Repeat to replace the default skeleton."),
         click.option("--coordinate-template", default=COORDINATE_TEMPLATE,
                      help="3D column template with {part} and {axis} fields."),
         click.option("--confidence-template", default=CONFIDENCE_TEMPLATE,
@@ -97,10 +93,6 @@ def _recording_options(command):
         click.option("--confidence-threshold", type=click.FloatRange(min=0, max=1),
                      default=CONFIDENCE_THRESHOLD,
                      help="Set XYZ to NaN below this confidence, before normalization and modeling."),
-        click.option("--error-slope", type=float, default=ERROR_SLOPE,
-                     help="Slope of the log10 confidence-to-error regression (SLDS noise prior)."),
-        click.option("--error-intercept", type=float, default=ERROR_INTERCEPT,
-                     help="Intercept of the log10 confidence-to-error regression (SLDS noise prior)."),
         click.option("--size-normalize", is_flag=True,
                      help="Scale each mouse to the cohort median using its VEH shoulder and hip widths."),
         click.option("--subject-key", default=SUBJECT_KEY,
@@ -113,27 +105,10 @@ def _recording_options(command):
                      help="Leave this mouse out of a size-normalized fit and unlabeled. Repeat as needed."),
         click.option("--fps", type=click.FloatRange(min=0, min_open=True), default=100.0,
                      help="Source sampling rate."),
-        click.option("--stride", type=click.IntRange(min=1), default=3,
-                     help="Use every Nth frame for the model."),
         click.option("--skip-start-seconds", type=click.FloatRange(min=0),
                      help="Skip this much time from the start of each recording before gap handling. "
                           "Off by default, or inherited from the checkpoint when applying a completed fit."),
-        click.option("--gap-factor", type=click.FloatRange(min=1), default=GAP_FACTOR,
-                     help="Split gaps longer than this many source frame intervals."),
-        click.option("--interpolate-gap-frames", type=click.IntRange(min=0),
-                     help="Interpolate up to this many missing source frames and split longer gaps. "
-                          "A positive value overrides --gap-factor. Off by default, or inherited "
-                          "from the checkpoint when applying a completed fit."),
-        click.option("--min-segment-frames", type=click.IntRange(min=4), default=MIN_SEGMENT_FRAMES,
-                     help="Minimum sampled frames per segment or training clip."),
         click.option("--include-tail", is_flag=True, help="Include the three tail landmarks."),
-        click.option("--latent-dim", type=click.IntRange(min=1), default=6,
-                     help="Number of latent pose dimensions."),
-        click.option("--nan-warning-threshold", type=click.FloatRange(min=0, max=1),
-                     default=NAN_WARNING_THRESHOLD,
-                     help="Warn when a landmark is missing in more than this fraction of a training clip."),
-        click.option("--single-precision", is_flag=True,
-                     help="Disable JAX float64 to save GPU memory. May cause numerical instability."),
         click.option("--runs-dir", type=click.Path(file_okay=False, path_type=Path),
                      help="Parent folder for timestamped runs. Defaults to _kpms beside "
                           "the fit output or input parquet."),
@@ -143,6 +118,45 @@ def _recording_options(command):
     for option in reversed(options):
         command = option(command)
     return command
+
+
+def _recording_options(command):
+    """Add model options alongside the shared recording options."""
+    options = (
+        click.option("--anterior", "--anterior-keypoint", multiple=True, default=ANTERIOR,
+                     help="Front heading landmark. Repeat for multiple landmarks."),
+        click.option("--posterior", "--posterior-keypoint", multiple=True, default=POSTERIOR,
+                     help="Rear heading landmark. Repeat for multiple landmarks."),
+        click.option("--skeleton-edge", "skeleton_edges", type=(str, str), multiple=True,
+                     help="Landmark pair to draw. Repeat to replace the default skeleton."),
+        click.option("--error-slope", type=float, default=ERROR_SLOPE,
+                     help="Slope of the log10 confidence-to-error regression (SLDS noise prior)."),
+        click.option("--error-intercept", type=float, default=ERROR_INTERCEPT,
+                     help="Intercept of the log10 confidence-to-error regression (SLDS noise prior)."),
+        click.option("--added-noise-level", type=click.FloatRange(min=0), default=ADDED_NOISE_LEVEL,
+                     help="Uniform coordinate-noise half-width in coordinate units (mm here). "
+                          "Use 0 to disable. Checkpoint labeling reuses the saved value."),
+        click.option("--stride", type=click.IntRange(min=1), default=3,
+                     help="Use every Nth frame for the model."),
+        click.option("--gap-factor", type=click.FloatRange(min=1), default=GAP_FACTOR,
+                     help="Split gaps longer than this many source frame intervals."),
+        click.option("--interpolate-gap-frames", type=click.IntRange(min=0),
+                     help="Interpolate up to this many missing source frames and split longer gaps. "
+                          "A positive value overrides --gap-factor. Off by default, or inherited "
+                          "from the checkpoint when applying a completed fit."),
+        click.option("--min-segment-frames", type=click.IntRange(min=4), default=MIN_SEGMENT_FRAMES,
+                     help="Minimum sampled frames per segment or training clip."),
+        click.option("--latent-dim", type=click.IntRange(min=1), default=6,
+                     help="Number of latent pose dimensions."),
+        click.option("--nan-warning-threshold", type=click.FloatRange(min=0, max=1),
+                     default=NAN_WARNING_THRESHOLD,
+                     help="Warn when a landmark is missing in more than this fraction of a training clip."),
+        click.option("--single-precision", is_flag=True,
+                     help="Disable JAX float64 to save GPU memory. May cause numerical instability."),
+    )
+    for option in reversed(options):
+        command = option(command)
+    return _data_options(command)
 
 
 def _sampler_options(command):
@@ -179,6 +193,9 @@ def _sampler_options(command):
               help="Label SOURCE from a completed run directory without refitting.")
 @click.option("--syllable-movies", is_flag=True,
               help="Save top-down and side-view grid movies for every observed syllable.")
+@click.option("--movie-include-tail", is_flag=True,
+              help="Show tail landmarks in syllable movies without adding them to the model. "
+                   "Also works with --apply-checkpoint.")
 @click.option("--syllable-movie-grid", type=(click.IntRange(min=1), click.IntRange(min=1)),
               default=SYLLABLE_MOVIE_GRID, metavar="ROWS COLS",
               help="Grid dimensions for --syllable-movies. Each tile is one example bout.")
@@ -215,6 +232,22 @@ def scan_cli(source, verbose, single_precision, **options):
 def pca_cli(source, verbose, single_precision, **options):
     """Inspect pose PCA and cumulative variance before fitting syllables."""
     _run(check_pca, source, verbose, single_precision, options)
+
+
+@click.command(context_settings={"show_default": True})
+@_data_options
+@click.option("--confidence-bin-width", type=click.FloatRange(min=0, min_open=True), default=0.05,
+              help="Confidence bin width; all three frames must fall in the same bin.")
+@click.option("--min-bin-samples", type=click.IntRange(min=3), default=200,
+              help="Minimum original-rate triplets per landmark/confidence bin.")
+@click.option("--max-bin-samples", type=click.IntRange(min=3), default=20_000,
+              help="Maximum retained triplets per bin for the jitter estimate.")
+@click.option("--timing-tolerance", type=click.FloatRange(min=0, max=1, min_open=True, max_open=True),
+              default=0.1, help="Allowed frame interval deviation as a fraction of 1/fps.")
+@click.option("--seed", type=click.IntRange(min=0), default=0, help="Seed for sampling triplets.")
+def calibration_cli(source, verbose, **options):
+    """Estimate error slope/intercept from original-rate VEH jitter; save diagnostics without fitting."""
+    _run(calibrate_noise, source, verbose, False, options)
 
 
 if __name__ == "__main__":

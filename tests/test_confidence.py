@@ -44,7 +44,7 @@ class ConfidenceTests(unittest.TestCase):
         )
 
     def test_mask_precedes_vehicle_size_calibration(self):
-        _, segments, _, _, normalization, scores = self.prepare(size_normalize=True)
+        _, segments, _, _, normalization, scores, _ = self.prepare(size_normalize=True)
         self.assertEqual(normalization["size_factors"], {"a": 1.5, "b": .75})
         pose = segments["recording_0_segment_0"][0]
         self.assertTrue(np.isnan(pose[:16]).all())
@@ -52,7 +52,7 @@ class ConfidenceTests(unittest.TestCase):
         np.testing.assert_allclose(np.linalg.norm(pose[16:, 0] - pose[16:, 1], axis=-1), 15)
 
         # Hip confidences are still required and masked when only shoulders are modeled.
-        *_, normalization, _ = km._prepare_recordings(
+        *_, normalization, _, _ = km._prepare_recordings(
             self.source, bodyparts=km.ANTERIOR, fps=10, stride=1,
             min_segment_frames=4, size_normalize=True,
         )
@@ -63,7 +63,7 @@ class ConfidenceTests(unittest.TestCase):
         self.frames.loc[24:29, column] = [.1, .5, .8, np.nan, np.inf, 1.2]
         self.frames = self.frames.rename(columns={f"{part}_confidence": f"score_{part}"
                                                  for part in self.parts})
-        _, segments, _, _, _, scores = self.prepare(confidence_template="score_{part}")
+        _, segments, _, _, _, scores, _ = self.prepare(confidence_template="score_{part}")
         key = "recording_1_segment_0"
         pose = segments[key][0]
         self.assertTrue(np.isnan(pose[[0, 3, 4], 0]).all())
@@ -86,13 +86,13 @@ class ConfidenceTests(unittest.TestCase):
         np.testing.assert_equal(sampled_scores[[0, 1, 3, 4]], .8)
         np.testing.assert_array_equal(indices, [0, 0, 1, 2, 3, 3, 4])
 
-        _, _, training, _, _, confidences = self.prepare(train_seconds=.6)
+        _, _, training, _, _, confidences, _ = self.prepare(train_seconds=.6)
         for key, clip in training.items():
             self.assertEqual(confidences[key].shape, clip.shape[:2])
             np.testing.assert_array_equal(confidences[key] == 0, np.isnan(clip).any(axis=-1))
 
     def test_model_and_labeling_receive_actual_confidences(self):
-        _, segments, training, parts, _, confidences = self.prepare()
+        _, segments, training, parts, _, confidences, _ = self.prepare()
         kpms = Mock()
         config = {}
         kpms.setup_project.side_effect = lambda project, **kwargs: config.update(kwargs)
@@ -103,11 +103,15 @@ class ConfidenceTests(unittest.TestCase):
                                          "mask": np.ones((1, 24))}, {})
         kpms.estimate_sigmasq_loc.return_value = 2.
         kpms.fit_pca.return_value = SimpleNamespace(components_=np.zeros((10, 12)))
-        with patch.object(km, "_save_pca_scree"):
-            result, *_ = km._prepare_model(
-                kpms, self.source.parent, training, parts, km.ANTERIOR, km.POSTERIOR,
-                10, 6, confidences=confidences, error_slope=-1., error_intercept=.5,
-            )
+        for level in (0., .3):
+            with self.subTest(added_noise_level=level), patch.object(km, "_save_pca_scree"):
+                result, *_ = km._prepare_model(
+                    kpms, self.source.parent, training, parts, km.ANTERIOR, km.POSTERIOR,
+                    10, 6, confidences=confidences, error_slope=-1., error_intercept=.5,
+                    added_noise_level=level,
+                )
+                self.assertEqual(result["added_noise_level"], level)
+                self.assertEqual(kpms.format_data.call_args.kwargs["added_noise_level"], level)
         self.assertEqual(result["error_estimator"], {"slope": -1., "intercept": .5})
         for key, values in kpms.format_data.call_args.kwargs["confidences"].items():
             np.testing.assert_equal(values, confidences[key])
@@ -119,11 +123,78 @@ class ConfidenceTests(unittest.TestCase):
             km._label_frames(kpms, {}, {key: segments[key]}, result, 96, 1, 1, None, False,
                              confidences=confidences)
         np.testing.assert_equal(kpms.format_data.call_args.kwargs["confidences"][key], confidences[key])
+        self.assertEqual(kpms.format_data.call_args.kwargs["added_noise_level"], .3)
+
+    def test_added_noise_rejects_negative_or_nonfinite_values(self):
+        kpms = Mock()
+        for level in (-.1, np.nan, np.inf):
+            with self.subTest(level=level), self.assertRaisesRegex(ValueError, "Added noise level"):
+                km._prepare_model(kpms, self.source.parent, {}, self.parts,
+                                  km.ANTERIOR, km.POSTERIOR, 10, 6, added_noise_level=level)
+        kpms.setup_project.assert_not_called()
+
+    def test_display_tail_preserves_model_inputs_scaling_and_gap_alignment(self):
+        for index, part in enumerate(km.TAIL_PARTS):
+            for axis in "xyz":
+                self.frames[f"{part}_{axis}_mm"] = 1000. + index
+            # A completely untracked display landmark must not exclude any model segments.
+            self.frames[f"{part}_confidence"] = .1 if index == 1 else .9
+        self.frames = self.frames[self.frames.timestamp.ne(.7)]
+        options = dict(size_normalize=True, interpolate_gap_frames=2, train_seconds=.6)
+        baseline = self.prepare(**options)
+        displayed = self.prepare(movie_include_tail=True, **options)
+        pd.testing.assert_frame_equal(baseline[0], displayed[0])
+        self.assertEqual(baseline[3:5], displayed[3:5])
+        self.assertEqual(baseline[1].keys(), displayed[1].keys())
+        for key, (pose, rows, labels) in baseline[1].items():
+            np.testing.assert_equal(displayed[1][key][0], pose)
+            np.testing.assert_equal(displayed[1][key][1], rows)
+            np.testing.assert_equal(displayed[1][key][2], labels)
+            np.testing.assert_equal(displayed[5][key], baseline[5][key])
+            shown = displayed[6][key]
+            self.assertEqual(shown.shape, (len(pose), len(self.parts) + 3, 3))
+            self.assertTrue(np.isnan(shown[:, len(self.parts) + 1]).all())
+            self.assertTrue(np.isnan(shown[7]).all())
+        for key in baseline[2]:
+            np.testing.assert_equal(displayed[2][key], baseline[2][key])
+        # Model-only center at this frame is [20, 0, 10]; mouse a has scale 1.5.
+        shown = displayed[6]["recording_1_segment_0"]
+        np.testing.assert_allclose(shown[20, len(self.parts)], [1490, 1500, 1495])
+
+        # Already-modeled tail landmarks are displayed once, with identical model inputs.
+        self.frames["tail_middle_confidence"] = .9
+        baseline = self.prepare(include_tail=True, size_normalize=True)
+        displayed = self.prepare(include_tail=True, movie_include_tail=True, size_normalize=True)
+        self.assertEqual(displayed[3], [*self.parts, *km.TAIL_PARTS])
+        for key, (pose, _, _) in baseline[1].items():
+            np.testing.assert_equal(displayed[1][key][0], pose)
+            self.assertEqual(displayed[6][key].shape, pose.shape)
+
+    def test_labeling_keeps_display_tail_out_of_sampler(self):
+        _, segments, _, parts, _, confidences, _ = self.prepare()
+        key = "recording_1_segment_0"
+        pose = segments[key][0]
+        display = np.concatenate([pose, np.full((len(pose), 3, 3), np.nan)], axis=1)
+        kpms = Mock()
+        kpms.format_data.return_value = ({"Y": pose[None]}, {})
+        kpms.apply_model.return_value = {key: {
+            "syllable": np.zeros(len(pose), dtype=int), "centroid": pose.mean(axis=1),
+            "heading": np.zeros(len(pose)),
+        }}
+        utils = SimpleNamespace(get_durations=lambda states: np.array([len(states)]))
+        with patch.dict("sys.modules", {"jax_moseq.utils": utils}):
+            *_, movie_coords, _ = km._label_frames(
+                kpms, {}, {key: segments[key]}, {"bodyparts": parts}, 96, 1, 1, None, False,
+                confidences=confidences, syllable_movies=True, display_coordinates={key: display},
+            )
+        self.assertEqual(kpms.format_data.call_args.args[0][key].shape[1], len(parts))
+        self.assertEqual(movie_coords[key].shape[1], len(parts) + 3)
+        self.assertTrue(np.isnan(movie_coords[key][:, len(parts):]).all())
 
     def test_all_commands_collect_confidence_and_regression_options(self):
         self.frames.to_parquet(self.source)
         options = ["--confidence-threshold=.6", "--confidence-template=score_{part}",
-                   "--error-slope=-1", "--error-intercept=.5", str(self.source)]
+                   "--error-slope=-1", "--error-intercept=.5", "--added-noise-level=.2", str(self.source)]
         for command, function in ((cli, "fit_syllables"), (scan_cli, "scan_kappa"),
                                   (pca_cli, "check_pca")):
             with self.subTest(command=command.name), patch(
@@ -136,6 +207,10 @@ class ConfidenceTests(unittest.TestCase):
                 self.assertEqual(run.call_args.kwargs["confidence_template"], "score_{part}")
                 self.assertEqual(run.call_args.kwargs["error_slope"], -1.)
                 self.assertEqual(run.call_args.kwargs["error_intercept"], .5)
+                self.assertEqual(run.call_args.kwargs["added_noise_level"], .2)
+                result = CliRunner().invoke(command, [str(self.source)])
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(run.call_args.kwargs["added_noise_level"], .1)
 
 
 if __name__ == "__main__":

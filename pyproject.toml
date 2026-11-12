@@ -22,6 +22,7 @@ cuda = ["keypoint-moseq[cuda]>=0.8"]
 markolab-segment-train-kpms = "markolab_segment.cli:cli"
 markolab-segment-kappa-scan-kpms = "markolab_segment.cli:scan_cli"
 markolab-segment-pca-kpms = "markolab_segment.cli:pca_cli"
+markolab-segment-calibrate-noise-kpms = "markolab_segment.cli:calibration_cli"
 
 # Compatibility aliases for existing scripts.
 markolab-segment = "markolab_segment.cli:cli"
