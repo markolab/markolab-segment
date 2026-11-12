@@ -60,15 +60,15 @@ class ConfidenceTests(unittest.TestCase):
 
     def test_cutoff_missing_scores_and_custom_columns(self):
         column = "left_shoulder_confidence"
-        self.frames.loc[24:28, column] = [.1, .5, .8, np.nan, np.inf]
+        self.frames.loc[24:29, column] = [.1, .5, .8, np.nan, np.inf, 1.2]
         self.frames = self.frames.rename(columns={f"{part}_confidence": f"score_{part}"
                                                  for part in self.parts})
         _, segments, _, _, _, scores = self.prepare(confidence_template="score_{part}")
         key = "recording_1_segment_0"
         pose = segments[key][0]
         self.assertTrue(np.isnan(pose[[0, 3, 4], 0]).all())
-        self.assertTrue(np.isfinite(pose[[1, 2], 0]).all())
-        np.testing.assert_allclose(scores[key][:5, 0], [0, .5, .8, 0, 0])
+        self.assertTrue(np.isfinite(pose[[1, 2, 5], 0]).all())
+        np.testing.assert_allclose(scores[key][:6, 0], [0, .5, .8, 0, 0, 1.2])
         with self.assertRaisesRegex(ValueError, "confidence-template"):
             km._prepare_recordings(self.source, bodyparts=self.parts)
         with self.assertRaisesRegex(ValueError, "Confidence threshold"):

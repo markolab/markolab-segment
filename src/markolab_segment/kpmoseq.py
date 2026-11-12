@@ -241,8 +241,9 @@ def _prepare_recordings(
         for part, column in zip(confidence_parts, confidence_columns):
             scores = frames[column].to_numpy(dtype=float, na_value=np.nan)
             finite = np.isfinite(scores)
-            if ((scores[finite] < 0) | (scores[finite] > 1)).any():
-                raise ValueError(f"Confidence column {column!r} must contain scores between 0 and 1.")
+            # Tracker scores can exceed one; kp-moseq accepts nonnegative confidences.
+            if (scores[finite] < 0).any():
+                raise ValueError(f"Confidence column {column!r} must contain nonnegative scores.")
             rejected = ~finite | (scores < confidence_threshold)
             xyz_columns = [coordinate_template.format(part=part, axis=axis) for axis in "xyz"]
             frames.loc[rejected, xyz_columns] = np.nan
