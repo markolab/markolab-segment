@@ -30,7 +30,6 @@ from .kpmoseq import (
     START_TIME_KEY,
     SUBJECT_KEY,
     SYLLABLE_KEY,
-    SYLLABLE_MOVIE_COVERAGE,
     SYLLABLE_MOVIE_GRID,
     TARGET_DURATION,
     TIMESTAMP_KEY,
@@ -179,13 +178,10 @@ def _sampler_options(command):
 @click.option("--apply-checkpoint", type=click.Path(exists=True, file_okay=False, path_type=Path),
               help="Label SOURCE from a completed run directory without refitting.")
 @click.option("--syllable-movies", is_flag=True,
-              help="Save top-down and side-view grid movies of example syllable bouts.")
+              help="Save top-down and side-view grid movies for every observed syllable.")
 @click.option("--syllable-movie-grid", type=(click.IntRange(min=1), click.IntRange(min=1)),
               default=SYLLABLE_MOVIE_GRID, metavar="ROWS COLS",
               help="Grid dimensions for --syllable-movies. Each tile is one example bout.")
-@click.option("--syllable-movie-coverage", type=click.FloatRange(min=0, max=1, min_open=True),
-              default=SYLLABLE_MOVIE_COVERAGE,
-              help="Render the most common syllables covering this fraction of labeled frames.")
 def cli(source, verbose, single_precision, **options):
     """Fit Keypoint-MoSeq to SOURCE and write frame-level syllables to Parquet."""
     _run(fit_syllables, source, verbose, single_precision, options)

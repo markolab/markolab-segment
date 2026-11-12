@@ -26,7 +26,6 @@ TREATMENT_KEY = "session"
 VEHICLE_LABEL = "veh"
 SYLLABLE_KEY = "syllable"
 SYLLABLE_MOVIE_GRID = (2, 3)
-SYLLABLE_MOVIE_COVERAGE = 0.9
 COORDINATE_TEMPLATE = "{part}_{axis}_mm"
 CONFIDENCE_TEMPLATE = "{part}_confidence"
 CONFIDENCE_THRESHOLD = 0.5
@@ -691,20 +690,16 @@ def _save_syllable_quality(project, labels, durations, fps):
 
 
 def _save_syllable_movies(kpms, project, coordinates, results, config, fps, grid=SYLLABLE_MOVIE_GRID,
-                          *, included_syllables=None, output_dir=None):
+                          *, output_dir=None):
     rows, cols = grid
     before, after = round(0.25 * fps), max(1, round(0.75 * fps))
     instances = kpms.get_syllable_instances(
         {key: result["syllable"] for key, result in results.items()},
-        before_onset_frames=before, after_onset_frames=after,
-        min_instance_duration_frames=max(1, round(0.1 * fps)),
-        min_instances=rows * cols,
+        before_onset_frames=0, after_onset_frames=0,
+        min_instance_duration_frames=1, min_frequency=0, min_instances=1,
     )
-    if included_syllables is not None:
-        instances = {syllable: candidates for syllable, candidates in sorted(instances.items())
-                     if syllable in included_syllables}
     if not instances:
-        logger.warning("No syllables have enough instances for grid movies.")
+        logger.warning("No syllable instances are available for grid movies.")
         return
 
     bodyparts = config["use_bodyparts"]
@@ -712,21 +707,34 @@ def _save_syllable_movies(kpms, project, coordinates, results, config, fps, grid
     edges = kpms.get_edges(bodyparts, config["skeleton"])
     rng = np.random.default_rng(0)
     movies = {}
-    for syllable, candidates in instances.items():
+    for syllable, candidates in sorted(instances.items()):
+        # Prefer complete context, but retain syllables seen only at segment boundaries.
+        interior = [bout for bout in candidates
+                    if bout[1] >= before and bout[1] + after <= len(coordinates[bout[0]])]
+        candidates = interior or candidates
+        movie_rows, movie_cols = max(
+            ((r, c) for r in range(1, rows + 1) for c in range(1, cols + 1)
+             if r * c <= len(candidates)),
+            key=lambda shape: (shape[0] * shape[1], shape[1]),
+        )
+        n_examples = movie_rows * movie_cols
+        logger.info("Syllable %d: rendering %d distinct examples in a %d × %d grid%s",
+                    syllable, n_examples, movie_rows, movie_cols,
+                    " (boundary context padded)" if not interior else "")
         bouts, poses, centers = [], {}, {}
-        for tile, index in enumerate(rng.choice(len(candidates), rows * cols, replace=False)):
+        for tile, index in enumerate(rng.choice(len(candidates), n_examples, replace=False)):
             key, start, end = candidates[index]
-            clip = slice(start - before, start + after)
+            clip = np.clip(np.arange(start - before, start + after), 0, len(coordinates[key]) - 1)
             result = results[key]
             poses[tile], centers[tile] = _align_movie_bout(
                 coordinates[key][clip], result["centroid"][clip], torso,
                 before, result["heading"][start],
             )
             bouts.append((tile, before, before + end - start))
-        movies[syllable] = (bouts, poses, centers)
+        movies[syllable] = (bouts, poses, centers, movie_rows, movie_cols)
 
     # Use a shared scale for both views and all syllables.
-    extents = [np.nanmax(np.abs(pose)) for _, poses, _ in movies.values() for pose in poses.values()]
+    extents = [np.nanmax(np.abs(pose)) for _, poses, _, _, _ in movies.values() for pose in poses.values()]
     window_size = max(16, int(np.ceil(np.percentile(extents, 95) * 2.2 / 16)) * 16)
     headings = {tile: np.zeros(before + after) for tile in range(rows * cols)}
     movie_root = project / "syllable_movies" if output_dir is None else output_dir
@@ -734,9 +742,9 @@ def _save_syllable_movies(kpms, project, coordinates, results, config, fps, grid
         view_dir = movie_root / view
         view_dir.mkdir(parents=True, exist_ok=True)
         logger.info("Rendering %s-view syllable movies to %s", view, view_dir)
-        for syllable, (bouts, poses, centers) in movies.items():
+        for syllable, (bouts, poses, centers, movie_rows, movie_cols) in movies.items():
             frames = kpms.grid_movie(
-                bouts, rows, cols, video_paths=None, video_frame_indexes=None,
+                bouts, movie_rows, movie_cols, video_paths=None, video_frame_indexes=None,
                 coordinates={tile: pose[..., axes] for tile, pose in poses.items()},
                 centroids={tile: center[..., axes] for tile, center in centers.items()},
                 headings=headings, window_size=window_size, scaled_window_size=192,
@@ -765,7 +773,6 @@ def fit_syllables(
     fit_iters=500, apply_iters=100, serial=False, verbose=False, runs_dir=None, skeleton_edges=(),
     apply_batch_size=APPLY_BATCH_SIZE, apply_checkpoint=None, apply_serial=None,
     syllable_movies=False, syllable_movie_grid=SYLLABLE_MOVIE_GRID,
-    syllable_movie_coverage=SYLLABLE_MOVIE_COVERAGE,
     nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False,
     error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT, **recording_options,
 ):
@@ -780,8 +787,6 @@ def fit_syllables(
         raise ValueError("The syllable column must be distinct from the session and timestamp columns.")
     if apply_batch_size < 1:
         raise ValueError("Application batch size must be at least 1.")
-    if not 0 < syllable_movie_coverage <= 1:
-        raise ValueError("Syllable movie coverage must be greater than zero and at most one.")
     import keypoint_moseq as kpms
 
     parallel = False if serial else None
@@ -882,19 +887,15 @@ def fit_syllables(
     labels, frequencies, order = _reindex_syllables(
         labels, movie_results, model["params"]["pi"].shape[0], order=order,
     )
-    cumulative_frames = frequencies["frames"].cumsum().to_numpy()
-    kept = np.searchsorted(cumulative_frames, syllable_movie_coverage * cumulative_frames[-1]) + 1
-    frequencies["within_movie_coverage"] = frequencies["syllable"] < kept
     frequency_path = project / f"{output.stem}_frequencies.csv"
     frequencies.to_csv(frequency_path, index=False)
-    logger.info("Using frequency-ranked syllable IDs; first %d cover %.1f%% of labeled frames",
-                kept, 100 * frequencies["cumulative_frame_fraction"].iloc[kept - 1])
+    logger.info("Using frequency-ranked syllable IDs for %d observed syllables",
+                int((frequencies["frames"] > 0).sum()))
     logger.info("Saved model IDs, frame counts, and cumulative coverage to %s", frequency_path)
     if apply_checkpoint is None:
         metrics_path = project / "fit_metrics.json"
         metrics = json.loads(metrics_path.read_text())
         metrics["syllable_order"] = order.tolist()
-        metrics["syllable_movie_coverage"] = syllable_movie_coverage
         metrics_path.write_text(json.dumps(metrics, indent=2) + "\n")
     sidecar[syllable_key] = labels
     _save_syllable_quality(project, labels, durations, model_fps)
@@ -909,7 +910,6 @@ def fit_syllables(
         movie_dir = project / f"{output.stem}_movies" if apply_checkpoint is not None else None
         _save_syllable_movies(
             kpms, project, movie_coordinates, movie_results, config, model_fps, syllable_movie_grid,
-            included_syllables=set(frequencies.loc[frequencies["within_movie_coverage"], "syllable"]),
             output_dir=movie_dir,
         )
 
