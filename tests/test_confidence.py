@@ -1,0 +1,142 @@
+"""Confidence masking and propagation without running the GPU sampler."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+import pandas as pd
+from click.testing import CliRunner
+
+from markolab_segment import kpmoseq as km
+from markolab_segment.cli import cli, pca_cli, scan_cli
+
+
+class ConfidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.source = Path(self.directory.name) / "input.parquet"
+        self.parts = (*km.ANTERIOR, *km.POSTERIOR)
+        rows = []
+        for mouse, width in (("a", 10), ("b", 20)):
+            for treatment in ("veh", "doi"):
+                for frame in range(24):
+                    row = {"session_uuid": f"{mouse}-{treatment}", "subject": mouse,
+                           "session": treatment, "timestamp": frame / 10}
+                    for index, part in enumerate(self.parts):
+                        outlier = mouse == "a" and treatment == "veh" and frame < 16
+                        size = 100 if outlier else width * (1 if index < 2 else .6)
+                        row.update({f"{part}_x_mm": float(frame),
+                                    f"{part}_y_mm": (-1 if index % 2 else 1) * size / 2,
+                                    f"{part}_z_mm": 10.,
+                                    f"{part}_confidence": .1 if outlier else .9})
+                    rows.append(row)
+        self.frames = pd.DataFrame(rows)
+
+    def prepare(self, **options):
+        self.frames.to_parquet(self.source, index=False)
+        return km._prepare_recordings(
+            self.source, bodyparts=self.parts, fps=10, stride=1, min_segment_frames=4,
+            **options,
+        )
+
+    def test_mask_precedes_vehicle_size_calibration(self):
+        _, segments, _, _, normalization, scores = self.prepare(size_normalize=True)
+        self.assertEqual(normalization["size_factors"], {"a": 1.5, "b": .75})
+        pose = segments["recording_0_segment_0"][0]
+        self.assertTrue(np.isnan(pose[:16]).all())
+        self.assertTrue((scores["recording_0_segment_0"][:16] == 0).all())
+        np.testing.assert_allclose(np.linalg.norm(pose[16:, 0] - pose[16:, 1], axis=-1), 15)
+
+        # Hip confidences are still required and masked when only shoulders are modeled.
+        *_, normalization, _ = km._prepare_recordings(
+            self.source, bodyparts=km.ANTERIOR, fps=10, stride=1,
+            min_segment_frames=4, size_normalize=True,
+        )
+        self.assertEqual(normalization["size_factors"], {"a": 1.5, "b": .75})
+
+    def test_cutoff_missing_scores_and_custom_columns(self):
+        column = "left_shoulder_confidence"
+        self.frames.loc[24:28, column] = [.1, .5, .8, np.nan, np.inf]
+        self.frames = self.frames.rename(columns={f"{part}_confidence": f"score_{part}"
+                                                 for part in self.parts})
+        _, segments, _, _, _, scores = self.prepare(confidence_template="score_{part}")
+        key = "recording_1_segment_0"
+        pose = segments[key][0]
+        self.assertTrue(np.isnan(pose[[0, 3, 4], 0]).all())
+        self.assertTrue(np.isfinite(pose[[1, 2], 0]).all())
+        np.testing.assert_allclose(scores[key][:5, 0], [0, .5, .8, 0, 0])
+        with self.assertRaisesRegex(ValueError, "confidence-template"):
+            km._prepare_recordings(self.source, bodyparts=self.parts)
+        with self.assertRaisesRegex(ValueError, "Confidence threshold"):
+            self.prepare(confidence_threshold=np.nan)
+
+    def test_confidences_follow_gap_grid_and_training_clips(self):
+        times = np.array([0, .1, .2, .5, .6, .7, .8])
+        pose = np.arange(7 * 4 * 3, dtype=float).reshape(7, 4, 3)
+        scores = np.full((7, 4), .8)
+        _, sampled, indices, sampled_scores = km._sample_segment(
+            times, pose, 2, np.array([0, 1, 2, 5, 6, 7, 8]), scores,
+        )
+        self.assertTrue(np.isnan(sampled[2]).all())
+        self.assertTrue((sampled_scores[2] == 0).all())
+        np.testing.assert_equal(sampled_scores[[0, 1, 3, 4]], .8)
+        np.testing.assert_array_equal(indices, [0, 0, 1, 2, 3, 3, 4])
+
+        _, _, training, _, _, confidences = self.prepare(train_seconds=.6)
+        for key, clip in training.items():
+            self.assertEqual(confidences[key].shape, clip.shape[:2])
+            np.testing.assert_array_equal(confidences[key] == 0, np.isnan(clip).any(axis=-1))
+
+    def test_model_and_labeling_receive_actual_confidences(self):
+        _, segments, training, parts, _, confidences = self.prepare()
+        kpms = Mock()
+        config = {}
+        kpms.setup_project.side_effect = lambda project, **kwargs: config.update(kwargs)
+        kpms.load_config.side_effect = lambda project: config.copy()
+        kpms.update_config.side_effect = lambda project, **kwargs: config.update(
+            cen_hypparams={"sigmasq_loc": kwargs["sigmasq_loc"]})
+        kpms.format_data.return_value = ({"Y": np.zeros((1, 24, 4, 3)),
+                                         "mask": np.ones((1, 24))}, {})
+        kpms.estimate_sigmasq_loc.return_value = 2.
+        kpms.fit_pca.return_value = SimpleNamespace(components_=np.zeros((10, 12)))
+        with patch.object(km, "_save_pca_scree"):
+            result, *_ = km._prepare_model(
+                kpms, self.source.parent, training, parts, km.ANTERIOR, km.POSTERIOR,
+                10, 6, confidences=confidences, error_slope=-1., error_intercept=.5,
+            )
+        self.assertEqual(result["error_estimator"], {"slope": -1., "intercept": .5})
+        for key, values in kpms.format_data.call_args.kwargs["confidences"].items():
+            np.testing.assert_equal(values, confidences[key])
+
+        key = "recording_1_segment_0"
+        kpms.apply_model.return_value = {key: {"syllable": np.zeros(24, dtype=int)}}
+        utils = SimpleNamespace(get_durations=lambda states: np.array([len(states)]))
+        with patch.dict("sys.modules", {"jax_moseq.utils": utils}):
+            km._label_frames(kpms, {}, {key: segments[key]}, result, 96, 1, 1, None, False,
+                             confidences=confidences)
+        np.testing.assert_equal(kpms.format_data.call_args.kwargs["confidences"][key], confidences[key])
+
+    def test_all_commands_collect_confidence_and_regression_options(self):
+        self.frames.to_parquet(self.source)
+        options = ["--confidence-threshold=.6", "--confidence-template=score_{part}",
+                   "--error-slope=-1", "--error-intercept=.5", str(self.source)]
+        for command, function in ((cli, "fit_syllables"), (scan_cli, "scan_kappa"),
+                                  (pca_cli, "check_pca")):
+            with self.subTest(command=command.name), patch(
+                f"markolab_segment.cli.{function}", return_value=self.source,
+            ) as run:
+                run.__name__ = function
+                result = CliRunner().invoke(command, options)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(run.call_args.kwargs["confidence_threshold"], .6)
+                self.assertEqual(run.call_args.kwargs["confidence_template"], "score_{part}")
+                self.assertEqual(run.call_args.kwargs["error_slope"], -1.)
+                self.assertEqual(run.call_args.kwargs["error_intercept"], .5)
+
+
+if __name__ == "__main__":
+    unittest.main()

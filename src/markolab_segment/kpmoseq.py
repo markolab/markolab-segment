@@ -28,6 +28,10 @@ SYLLABLE_KEY = "syllable"
 SYLLABLE_MOVIE_GRID = (2, 3)
 SYLLABLE_MOVIE_COVERAGE = 0.9
 COORDINATE_TEMPLATE = "{part}_{axis}_mm"
+CONFIDENCE_TEMPLATE = "{part}_confidence"
+CONFIDENCE_THRESHOLD = 0.5
+ERROR_SLOPE = -0.5
+ERROR_INTERCEPT = 0.25
 ANTERIOR = ("left_shoulder", "right_shoulder")
 POSTERIOR = ("left_hip", "right_hip")
 TORSO_PARTS = (
@@ -95,9 +99,10 @@ def _create_run_directory(anchor, runs_dir):
     return project
 
 
-def _sample_segment(times, coordinates, stride, frame_numbers):
+def _sample_segment(times, coordinates, stride, frame_numbers, confidences=None):
     if frame_numbers is None:
-        return times[::stride], coordinates[::stride].copy(), None
+        scores = confidences[::stride].copy() if confidences is not None else None
+        return times[::stride], coordinates[::stride].copy(), None, scores
 
     frame_numbers = frame_numbers - frame_numbers[0]
     sampled_frames = np.arange(0, frame_numbers[-1] + 1, stride)
@@ -107,7 +112,11 @@ def _sample_segment(times, coordinates, stride, frame_numbers):
     # Keep gaps on the model time grid. format_data imputes NaNs with low confidence.
     pose = np.full((len(sampled_frames), *coordinates.shape[1:]), np.nan, dtype=coordinates.dtype)
     pose[label_indices[observed]] = coordinates[observed]
-    return sampled_times, pose, label_indices
+    scores = None
+    if confidences is not None:
+        scores = np.zeros((len(sampled_frames), confidences.shape[1]), dtype=confidences.dtype)
+        scores[label_indices[observed]] = confidences[observed]
+    return sampled_times, pose, label_indices, scores
 
 
 def _recording_values(recordings, key):
@@ -160,7 +169,10 @@ def _prepare_recordings(
     interpolate_gap_frames=0, skip_start_seconds=None,
     size_normalize=False, subject_key=SUBJECT_KEY, treatment_key=TREATMENT_KEY,
     vehicle_label=VEHICLE_LABEL, size_factors=None, exclude_subjects=(),
+    confidence_template=CONFIDENCE_TEMPLATE, confidence_threshold=CONFIDENCE_THRESHOLD,
 ):
+    if not np.isfinite(confidence_threshold) or not 0 <= confidence_threshold <= 1:
+        raise ValueError("Confidence threshold must be finite and between 0 and 1.")
     if train_seconds == 0:
         train_seconds = None
     if skip_start_seconds is not None and (not np.isfinite(skip_start_seconds) or skip_start_seconds < 0):
@@ -185,6 +197,19 @@ def _prepare_recordings(
         if size_factors is None:
             read_columns.append(treatment_key)
             read_columns.extend(name for name in width_columns if name not in columns)
+    # Include size-calibration landmarks even when they are not model inputs.
+    confidence_parts = list(dict.fromkeys((*parts, *ANTERIOR, *POSTERIOR))) if (
+        size_normalize and size_factors is None
+    ) else parts
+    confidence_columns = []
+    if confidence_template is not None:
+        try:
+            if "{part}" not in confidence_template:
+                raise ValueError
+            confidence_columns = [confidence_template.format(part=part) for part in confidence_parts]
+        except (AttributeError, IndexError, KeyError, ValueError) as exc:
+            raise ValueError("Confidence template must use the {part} field.") from exc
+        read_columns.extend(confidence_columns)
     required = read_columns.copy()
     if since is not None:
         required.append(start_time_key)
@@ -192,7 +217,10 @@ def _prepare_recordings(
         raise ValueError("Frame keys, coordinate columns, and metadata columns must be distinct.")
     missing = sorted(set(required) - set(read_schema(source).names))
     if missing:
-        raise ValueError(f"Missing Parquet columns: {', '.join(missing)}")
+        hint = " Set --confidence-template to match the merged score columns." if (
+            set(missing) & set(confidence_columns)
+        ) else ""
+        raise ValueError(f"Missing Parquet columns: {', '.join(missing)}.{hint}")
 
     filters = [(start_time_key, ">=", since)] if since is not None else None
     logger.debug("Reading %d Parquet columns with filter %s", len(read_columns), filters)
@@ -208,8 +236,27 @@ def _prepare_recordings(
     if frames.duplicated(frame_keys).any():
         raise ValueError(f"{session_key!r} and {timestamp_key!r} must uniquely identify each frame.")
 
+    if confidence_columns:
+        masked = 0
+        for part, column in zip(confidence_parts, confidence_columns):
+            scores = frames[column].to_numpy(dtype=float, na_value=np.nan)
+            finite = np.isfinite(scores)
+            if ((scores[finite] < 0) | (scores[finite] > 1)).any():
+                raise ValueError(f"Confidence column {column!r} must contain scores between 0 and 1.")
+            rejected = ~finite | (scores < confidence_threshold)
+            xyz_columns = [coordinate_template.format(part=part, axis=axis) for axis in "xyz"]
+            frames.loc[rejected, xyz_columns] = np.nan
+            count = int(rejected.sum())
+            masked += count
+            logger.debug("Confidence mask: %s, %s/%s observations (%.1f%%)",
+                         part, f"{count:,}", f"{len(frames):,}", 100 * rejected.mean())
+        total = len(frames) * len(confidence_parts)
+        logger.info("Masked %s/%s landmark observations (%.1f%%) below confidence %.3g or nonfinite",
+                    f"{masked:,}", f"{total:,}", 100 * masked / total, confidence_threshold)
+
     segments = {}
     training = {}
+    confidences = {}
     recordings = frames.groupby(session_key, sort=False)
     logger.info("Loaded %s rows across %s recordings", f"{len(frames):,}", f"{recordings.ngroups:,}")
     size_normalization = None
@@ -259,6 +306,10 @@ def _prepare_recordings(
         rows = group.index.to_numpy()
         xyz = group[columns].to_numpy(dtype=np.float32, copy=True).reshape(-1, len(parts), 3)
         xyz[~np.isfinite(xyz)] = np.nan
+        scores = None
+        if confidence_columns:
+            scores = group[confidence_columns[:len(parts)]].to_numpy(dtype=np.float32, copy=True)
+            scores[~np.isfinite(xyz).all(axis=-1)] = 0
         if size_normalize:
             # Keep the frame centroid while scaling the landmark offsets.
             center = np.nansum(xyz, axis=1, keepdims=True)
@@ -287,8 +338,9 @@ def _prepare_recordings(
         for index, (start, stop) in enumerate(zip(bounds[:-1], bounds[1:])):
             segment = slice(start, stop)
             segment_frames = frame_numbers[segment] if frame_numbers is not None else None
-            sampled_times, pose, label_indices = _sample_segment(
+            sampled_times, pose, label_indices, sampled_scores = _sample_segment(
                 times[segment], xyz[segment], stride, segment_frames,
+                scores[segment] if scores is not None else None,
             )
             if len(pose) < min_segment_frames:
                 skipped_short += 1
@@ -298,11 +350,16 @@ def _prepare_recordings(
                 continue
             key = f"recording_{recording}_segment_{index}"
             segments[key] = (pose, rows[segment], label_indices)
+            if sampled_scores is not None:
+                confidences[key] = sampled_scores
             if use_clips:
                 for half, center in enumerate(clip_centers):
-                    clip = pose[np.abs(sampled_times - center) < half_clip]
+                    selected = np.abs(sampled_times - center) < half_clip
+                    clip = pose[selected]
                     if len(clip) >= min_segment_frames:
                         training[f"{key}_clip_{half}"] = clip
+                        if sampled_scores is not None:
+                            confidences[f"{key}_clip_{half}"] = sampled_scores[selected]
             elif train_seconds is not None:
                 # Keep short recordings intact when they fit within the clip budget.
                 training[key] = pose
@@ -324,7 +381,7 @@ def _prepare_recordings(
     if interpolate_gap_frames:
         logger.info("Bridged %s gaps of up to %d missing source frames",
                     f"{bridged_gaps:,}", interpolate_gap_frames)
-    return frames[frame_keys].copy(), segments, training, parts, size_normalization
+    return frames[frame_keys].copy(), segments, training, parts, size_normalization, confidences
 
 
 def _save_pca_scree(pca, project):
@@ -373,7 +430,12 @@ def _warn_missing_keypoints(training, parts, threshold):
 
 
 def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, latent_dim,
-                   skeleton_edges=(), *, nan_warning_threshold=NAN_WARNING_THRESHOLD):
+                   skeleton_edges=(), *, nan_warning_threshold=NAN_WARNING_THRESHOLD,
+                   confidences=None, confidence_template=CONFIDENCE_TEMPLATE,
+                   confidence_threshold=CONFIDENCE_THRESHOLD,
+                   error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT):
+    if not np.isfinite([error_slope, error_intercept]).all():
+        raise ValueError("Error regression slope and intercept must be finite.")
     if not anterior or not posterior:
         raise ValueError("Specify at least one anterior and one posterior keypoint.")
     part_names = set(parts)
@@ -395,10 +457,27 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
         project, overwrite=True, bodyparts=parts, use_bodyparts=parts, fps=fps,
         anterior_bodyparts=list(anterior), posterior_bodyparts=list(posterior),
         skeleton=skeleton, latent_dim=latent_dim,
+        confidence_template=confidence_template, confidence_threshold=confidence_threshold,
+        conf_threshold=confidence_threshold,
+        error_estimator={"slope": error_slope, "intercept": error_intercept},
     )
     config = kpms.load_config(project)
+    logger.info("Confidence-to-error regression: slope %.6g, intercept %.6g",
+                error_slope, error_intercept)
     _warn_missing_keypoints(training, parts, nan_warning_threshold)
-    data, metadata = kpms.format_data(training, **config)
+    scores = {key: confidences[key] for key in training} if confidences else None
+    data, metadata = kpms.format_data(training, confidences=scores, **config)
+    filter_size = max(1, round(fps))
+    sigmasq_loc = float(kpms.estimate_sigmasq_loc(
+        data["Y"], data["mask"], filter_size=filter_size,
+    ))
+    if not np.isfinite(sigmasq_loc) or sigmasq_loc <= 0:
+        raise ValueError("Centroid movement variance could not be estimated as a finite positive value. "
+                         "Check the training coordinates and recording coverage.")
+    kpms.update_config(project, sigmasq_loc=sigmasq_loc)
+    config = kpms.load_config(project)
+    logger.info("Estimated sigmasq_loc %.6g using a %d-frame centroid filter at %.3g Hz",
+                sigmasq_loc, filter_size, fps)
     logger.info("Fitting pose PCA")
     pca = kpms.fit_pca(**data, **config)
     kpms.save_pca(pca, project)
@@ -414,11 +493,12 @@ def check_pca(
     source, *, fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR,
     latent_dim=6, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS, skeleton_edges=(),
     nan_warning_threshold=NAN_WARNING_THRESHOLD,
+    error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT,
     **recording_options,
 ):
     """Save PCA diagnostics for the selected training data."""
     source = Path(source)
-    frame_keys, segments, training, parts, _ = _prepare_recordings(
+    frame_keys, segments, training, parts, _, confidences = _prepare_recordings(
         source, fps=fps, stride=stride, train_seconds=train_seconds, **recording_options,
     )
     del frame_keys, segments
@@ -426,7 +506,11 @@ def check_pca(
 
     project = _create_run_directory(source, runs_dir)
     _prepare_model(kpms, project, training, parts, anterior, posterior, fps / stride,
-                   latent_dim, skeleton_edges, nan_warning_threshold=nan_warning_threshold)
+                   latent_dim, skeleton_edges, nan_warning_threshold=nan_warning_threshold,
+                   confidences=confidences,
+                   confidence_template=recording_options.get("confidence_template", CONFIDENCE_TEMPLATE),
+                   confidence_threshold=recording_options.get("confidence_threshold", CONFIDENCE_THRESHOLD),
+                   error_slope=error_slope, error_intercept=error_intercept)
     return project
 
 
@@ -507,7 +591,7 @@ def _save_fit_metrics(kpms, project, model, data, iteration, fps, metrics):
 
 def _label_frames(
     kpms, model, segments, config, n_frames, stride, apply_iters, parallel, verbose,
-    *, apply_batch_size=APPLY_BATCH_SIZE, syllable_movies=False, ar_only=False,
+    *, apply_batch_size=APPLY_BATCH_SIZE, syllable_movies=False, ar_only=False, confidences=None,
 ):
     from jax_moseq.utils import get_durations
 
@@ -524,7 +608,8 @@ def _label_frames(
     for start in range(0, len(keys), apply_batch_size):
         batch = keys[start:start + apply_batch_size]
         coordinates = {key: segments[key][0] for key in batch}
-        data, metadata = kpms.format_data(coordinates, **config)
+        scores = {key: confidences[key] for key in batch} if confidences else None
+        data, metadata = kpms.format_data(coordinates, confidences=scores, **config)
         logger.info("Labeling segments %d–%d of %d (model input shape %s)",
                     start + 1, start + len(batch), len(keys), data["Y"].shape)
         results = kpms.apply_model(
@@ -680,7 +765,8 @@ def fit_syllables(
     apply_batch_size=APPLY_BATCH_SIZE, apply_checkpoint=None, apply_serial=None,
     syllable_movies=False, syllable_movie_grid=SYLLABLE_MOVIE_GRID,
     syllable_movie_coverage=SYLLABLE_MOVIE_COVERAGE,
-    nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False, **recording_options,
+    nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False,
+    error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT, **recording_options,
 ):
     """Fit syllables and write them with the chosen frame keys to a Parquet file."""
     source = Path(source)
@@ -708,6 +794,12 @@ def fit_syllables(
         if Path(metrics["source"]).resolve() != source.resolve():
             raise ValueError("SOURCE must match the source of the completed fit.")
         config = kpms.load_config(project)
+        # Reuse the fit's masking and noise settings, including legacy unfiltered fits.
+        recording_options.update(
+            confidence_template=config.get("confidence_template"),
+            confidence_threshold=config.get("confidence_threshold", CONFIDENCE_THRESHOLD),
+        )
+        logger.info("Using checkpoint confidence mask and error regression from config.yml")
         if not np.isclose(model_fps, metrics["model_fps"]):
             raise ValueError("Set --fps and --stride to match the checkpoint's model frame rate.")
         if ar_only and not metrics.get("ar_only", False):
@@ -725,7 +817,7 @@ def fit_syllables(
             if recording_options.get(option) is None:
                 recording_options[option] = metrics.get(option, 0)
 
-    sidecar, segments, training, parts, normalization = _prepare_recordings(
+    sidecar, segments, training, parts, normalization, confidences = _prepare_recordings(
         source, session_key=session_key, timestamp_key=timestamp_key,
         fps=fps, stride=stride, **recording_options,
     )
@@ -740,6 +832,10 @@ def fit_syllables(
         config, data, metadata, pca = _prepare_model(
             kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges,
             nan_warning_threshold=nan_warning_threshold,
+            confidences=confidences,
+            confidence_template=recording_options.get("confidence_template", CONFIDENCE_TEMPLATE),
+            confidence_threshold=recording_options.get("confidence_threshold", CONFIDENCE_THRESHOLD),
+            error_slope=error_slope, error_intercept=error_intercept,
         )
         del training
         model = _fit_model(
@@ -754,6 +850,10 @@ def fit_syllables(
             "syllables_output": str(output.resolve()),
             "training_frames": training_frames,
             "model_fps": model_fps,
+            "sigmasq_loc": float(config["cen_hypparams"]["sigmasq_loc"]),
+            "confidence_template": config["confidence_template"],
+            "confidence_threshold": config["confidence_threshold"],
+            "error_estimator": config["error_estimator"],
             "interpolate_gap_frames": recording_options.get("interpolate_gap_frames") or 0,
             "skip_start_seconds": recording_options.get("skip_start_seconds") or 0,
             "latent_dim": latent_dim,
@@ -775,6 +875,7 @@ def fit_syllables(
     labels, durations, movie_coordinates, movie_results = _label_frames(
         kpms, model, segments, config, len(sidecar), stride, apply_iters, apply_parallel, verbose,
         apply_batch_size=apply_batch_size, syllable_movies=syllable_movies, ar_only=ar_only,
+        confidences=confidences,
     )
     order = metrics.get("syllable_order") if apply_checkpoint is not None else None
     labels, frequencies, order = _reindex_syllables(
@@ -819,7 +920,8 @@ def scan_kappa(
     fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR, latent_dim=6,
     ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=SCAN_AR_ITERS, fit_iters=SCAN_FIT_ITERS,
     serial=False, verbose=False, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS, skeleton_edges=(),
-    nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False, **recording_options,
+    nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False,
+    error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT, **recording_options,
 ):
     """Compare syllable durations and return the timestamped run directory."""
     source = Path(source)
@@ -831,7 +933,7 @@ def scan_kappa(
     if len(kappas) < 2 or not all(np.isfinite(k) and k > 0 for k in kappas):
         raise ValueError("Provide at least two distinct, finite, positive kappa values.")
 
-    frame_keys, segments, training, parts, _ = _prepare_recordings(
+    frame_keys, segments, training, parts, _, confidences = _prepare_recordings(
         source, fps=fps, stride=stride, train_seconds=train_seconds, **recording_options
     )
     del frame_keys, segments
@@ -845,6 +947,10 @@ def scan_kappa(
     config, data, metadata, pca = _prepare_model(
         kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges,
         nan_warning_threshold=nan_warning_threshold,
+        confidences=confidences,
+        confidence_template=recording_options.get("confidence_template", CONFIDENCE_TEMPLATE),
+        confidence_threshold=recording_options.get("confidence_threshold", CONFIDENCE_THRESHOLD),
+        error_slope=error_slope, error_intercept=error_intercept,
     )
     del training
     for index, kappa in enumerate(kappas, 1):
@@ -862,6 +968,11 @@ def scan_kappa(
         "ar_only": ar_only,
         "ar_kappa": np.asarray(kappas) * (1 if ar_only else ar_kappa_factor),
         "training_frames": training_frames,
+        "sigmasq_loc": float(config["cen_hypparams"]["sigmasq_loc"]),
+        "confidence_template": config["confidence_template"],
+        "confidence_threshold": config["confidence_threshold"],
+        "error_slope": config["error_estimator"]["slope"],
+        "error_intercept": config["error_estimator"]["intercept"],
         "median_duration_frames": median_frames,
         "median_duration_seconds": durations,
         "target_duration_seconds": target_duration,
