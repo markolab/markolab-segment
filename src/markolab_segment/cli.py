@@ -139,12 +139,13 @@ def _recording_options(command):
         click.option("--stride", type=click.IntRange(min=1), default=3,
                      help="Use every Nth frame for the model."),
         click.option("--gap-factor", type=click.FloatRange(min=1), default=GAP_FACTOR,
-                     help="Split gaps longer than this many source frame intervals."),
+                     help="Split gaps longer than this many source frame intervals. "
+                          "Shorter gaps retain missing time steps with zero confidence."),
         click.option("--interpolate-gap-frames", type=click.IntRange(min=0),
                      help="Interpolate up to this many missing source frames and split longer gaps. "
                           "A positive value overrides --gap-factor. Off by default, or inherited "
                           "from the checkpoint when applying a completed fit."),
-        click.option("--min-segment-frames", type=click.IntRange(min=4), default=MIN_SEGMENT_FRAMES,
+        click.option("--min-segment-frames", type=click.IntRange(min=5), default=MIN_SEGMENT_FRAMES,
                      help="Minimum sampled frames per segment or training clip."),
         click.option("--latent-dim", type=click.IntRange(min=1), default=6,
                      help="Number of latent pose dimensions."),
@@ -160,6 +161,8 @@ def _recording_options(command):
 
 
 def _sampler_options(command):
+    command = click.option("--seed", type=click.IntRange(min=0, max=2**32 - 1), default=0,
+                           help="Initial model seed; multiple fits use consecutive seeds.")(command)
     command = click.option("--ar-only", is_flag=True,
                            help="Use the AR-HMM for fitting and labeling.")(command)
     command = click.option("--serial", is_flag=True,
@@ -174,6 +177,11 @@ def _sampler_options(command):
 @_sampler_options
 @click.option("--train-seconds", type=click.FloatRange(min=0),
               help="Training clip length per recording half. Defaults to all usable frames.")
+@click.option("--num-models", type=click.IntRange(min=1), default=1,
+              help="Fit this many independent models and use EML to select one before labeling.")
+@click.option("--save-every", type=click.IntRange(min=0), default=100,
+              help="Save training checkpoints every N iterations for convergence plots. "
+                   "Use 0 to keep only each stage's final checkpoint.")
 @click.option("--output", type=click.Path(dir_okay=False, path_type=Path),
               help="Output Parquet path. Defaults to syllables.parquet in the model run directory.")
 @click.option("--syllable-key", default=SYLLABLE_KEY, help="Syllable column name in the output.")
@@ -190,7 +198,19 @@ def _sampler_options(command):
 @click.option("--apply-serial/--apply-parallel", default=None,
               help="Set message passing for labeling only. By default, follows --serial.")
 @click.option("--apply-checkpoint", type=click.Path(exists=True, file_okay=False, path_type=Path),
-              help="Label SOURCE from a completed run directory without refitting.")
+              help="Label SOURCE from a completed run without refitting, reusing its saved preprocessing.")
+@click.option("--posterior-average", is_flag=True,
+              help="Save framewise syllable probabilities after labeling with the selected model.")
+@click.option("--posterior-only", is_flag=True,
+              help="With --apply-checkpoint, save probabilities without fitting or rewriting hard labels/movies.")
+@click.option("--posterior-output", type=click.Path(dir_okay=False, path_type=Path),
+              help="Probability Parquet path. Defaults to <label filename>_probabilities.parquet in the run.")
+@click.option("--posterior-burn-in", type=click.IntRange(min=0), default=200,
+              help="SLDS inference iterations before collecting posterior samples.")
+@click.option("--posterior-samples", type=click.IntRange(min=1), default=100,
+              help="Number of SLDS posterior samples to average. AR-only uses exact HMM marginals.")
+@click.option("--posterior-steps-per-sample", type=click.IntRange(min=1), default=10,
+              help="SLDS inference iterations between posterior samples.")
 @click.option("--syllable-movies", is_flag=True,
               help="Save top-down and side-view grid movies for every observed syllable.")
 @click.option("--movie-include-tail", is_flag=True,

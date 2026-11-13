@@ -4,6 +4,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from importlib import import_module
+from importlib.metadata import PackageNotFoundError, version
 import json
 import logging
 from pathlib import Path
@@ -13,9 +14,14 @@ import warnings
 
 import numpy as np
 import pandas as pd
-from pyarrow.parquet import read_schema
+import pyarrow as pa
+from pyarrow.parquet import ParquetWriter, read_schema
 
 logger = logging.getLogger(__name__)
+
+
+class SamplerNaNError(ValueError):
+    """A model fit terminated because the sampler produced NaNs."""
 
 
 SESSION_KEY = "session_uuid"
@@ -99,6 +105,34 @@ def _create_run_directory(anchor, runs_dir):
     return project
 
 
+def _save_preprocessing(project, normalization, *, fps, stride, session_key=SESSION_KEY,
+                        timestamp_key=TIMESTAMP_KEY, **options):
+    """Keep the recording recipe alongside the model, including fixed VEH scales."""
+    recipe = {
+        "coordinate_template": COORDINATE_TEMPLATE, "start_time_key": START_TIME_KEY,
+        "gap_factor": GAP_FACTOR, "min_segment_frames": MIN_SEGMENT_FRAMES,
+        "since": None, "skip_start_seconds": 0, "interpolate_gap_frames": 0,
+        "size_normalize": normalization is not None,
+        **options, "fps": fps, "stride": stride,
+        "session_key": session_key, "timestamp_key": timestamp_key,
+    }
+    if normalization is not None:
+        recipe.update(normalization, size_normalize=True)
+        pd.Series(normalization["size_factors"], name="scale_factor").rename_axis("subject").to_csv(
+            project / "size_factors.csv",
+        )
+    if recipe.get("since") is not None:
+        recipe["since"] = pd.Timestamp(recipe["since"]).isoformat()
+    (project / "preprocessing.json").write_text(json.dumps(recipe, indent=2) + "\n")
+    versions = {}
+    for package in ("markolab-segment", "keypoint-moseq", "jax-moseq", "jax", "jaxlib", "numpy", "pandas", "pyarrow"):
+        try:
+            versions[package] = version(package)
+        except PackageNotFoundError:
+            continue
+    (project / "versions.json").write_text(json.dumps(versions, indent=2) + "\n")
+
+
 def _sample_segment(times, coordinates, stride, frame_numbers, confidences=None):
     if frame_numbers is None:
         scores = confidences[::stride].copy() if confidences is not None else None
@@ -173,6 +207,8 @@ def _prepare_recordings(
     movie_include_tail=False,
     selected_sessions=None, require_all_landmarks=True,
 ):
+    if not np.isfinite(fps) or fps <= 0 or not isinstance(stride, (int, np.integer)) or stride < 1:
+        raise ValueError("Provide a finite positive source frame rate and a positive integer stride.")
     if not np.isfinite(confidence_threshold) or not 0 <= confidence_threshold <= 1:
         raise ValueError("Confidence threshold must be finite and between 0 and 1.")
     if train_seconds == 0:
@@ -290,12 +326,16 @@ def _prepare_recordings(
         missing = sorted(set(subjects.values()) - size_factors.keys())
         if missing:
             raise ValueError(f"The checkpoint has no size factors for: {', '.join(missing)}")
+        if any(not np.isfinite(size_factors[mouse]) or size_factors[mouse] <= 0
+               for mouse in subjects.values()):
+            raise ValueError("Size factors must be finite and positive for every included mouse.")
         size_normalization = {
             "subject_key": subject_key, "treatment_key": treatment_key,
             "vehicle_label": vehicle_label, "size_factors": size_factors,
             "exclude_subjects": list(exclude_subjects),
         }
-        logger.info("Using per-mouse size factors for %d mice", len(set(subjects.values())))
+        logger.info("Using per-mouse size factors for %d mice (range %.4g–%.4g)",
+                    len(set(subjects.values())), min(size_factors.values()), max(size_factors.values()))
     skipped_short = skipped_missing = 0
     skipped_warmup = 0
     bridged_gaps = 0
@@ -314,7 +354,7 @@ def _prepare_recordings(
             times = times[first:]
         rows = group.index.to_numpy()
         xyz = group[columns].to_numpy(dtype=np.float32, copy=True).reshape(-1, len(display_parts), 3)
-        xyz[~np.isfinite(xyz)] = np.nan
+        xyz[~np.isfinite(xyz).all(axis=-1)] = np.nan
         scores = None
         if confidence_columns:
             scores = group[confidence_columns[:len(parts)]].to_numpy(dtype=np.float32, copy=True)
@@ -329,15 +369,19 @@ def _prepare_recordings(
             xyz *= size_factors[subjects[session]]
             xyz += center
         intervals = np.diff(times)
-        frame_numbers = None
+        if len(intervals) and not np.isclose(np.median(intervals) * fps, 1, rtol=.05):
+            logger.warning("Recording %s has median frame interval %.6g s, inconsistent with --fps %.6g; "
+                           "check the source frame rate before interpreting durations.",
+                           session, np.median(intervals), fps)
+        steps = np.maximum(1, np.rint(intervals * fps))
         if interpolate_gap_frames:
-            steps = np.maximum(1, np.rint(intervals * fps))
             split = steps > interpolate_gap_frames + 1
-            steps = np.where(split, 1, steps).astype(np.intp)
-            frame_numbers = np.r_[0, np.cumsum(steps)]
-            bridged_gaps += np.count_nonzero(steps > 1)
         else:
             split = intervals > gap_factor / fps
+        # Even gaps tolerated by gap_factor must retain their missing time steps.
+        steps = np.where(split, 1, steps).astype(np.intp)
+        frame_numbers = np.r_[0, np.cumsum(steps)]
+        bridged_gaps += np.count_nonzero(steps > 1)
         bounds = np.r_[0, np.flatnonzero(split) + 1, len(times)]
         span = times[-1] - times[0]
         use_clips = train_seconds is not None and span > 2 * train_seconds
@@ -347,7 +391,7 @@ def _prepare_recordings(
 
         for index, (start, stop) in enumerate(zip(bounds[:-1], bounds[1:])):
             segment = slice(start, stop)
-            segment_frames = frame_numbers[segment] if frame_numbers is not None else None
+            segment_frames = frame_numbers[segment]
             sampled_times, display_pose, label_indices, sampled_scores = _sample_segment(
                 times[segment], xyz[segment], stride, segment_frames,
                 scores[segment] if scores is not None else None,
@@ -370,6 +414,9 @@ def _prepare_recordings(
                     selected = np.abs(sampled_times - center) < half_clip
                     clip = pose[selected]
                     if len(clip) >= min_segment_frames:
+                        if require_all_landmarks and not np.isfinite(clip).all(axis=2).any(axis=0).all():
+                            skipped_missing += 1
+                            continue
                         training[f"{key}_clip_{half}"] = clip
                         if sampled_scores is not None:
                             confidences[f"{key}_clip_{half}"] = sampled_scores[selected]
@@ -386,14 +433,14 @@ def _prepare_recordings(
         "Prepared %d segments at %.3g Hz and %s training frames across %d sequences",
         len(segments), fps / stride, f"{sum(map(len, training.values())):,}", len(training),
     )
-    logger.debug("Skipped %d short segments and %d segments missing a landmark",
+    logger.debug("Skipped %d short segments and %d segments/clips missing an entire landmark",
                  skipped_short, skipped_missing)
     if skip_start_seconds:
         logger.info("Skipped %s rows in the first %.3g seconds of recordings",
                     f"{skipped_warmup:,}", skip_start_seconds)
-    if interpolate_gap_frames:
-        logger.info("Bridged %s gaps of up to %d missing source frames",
-                    f"{bridged_gaps:,}", interpolate_gap_frames)
+    if bridged_gaps:
+        logger.info("Preserved missing time steps across %s short gaps; missing observations have zero confidence",
+                    f"{bridged_gaps:,}")
     return (frames[frame_keys].copy(), segments, training, parts, size_normalization,
             confidences, display_coordinates)
 
@@ -499,6 +546,9 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
                 sigmasq_loc, filter_size, fps)
     logger.info("Fitting pose PCA")
     pca = kpms.fit_pca(**data, **config)
+    if latent_dim > pca.components_.shape[0]:
+        raise ValueError(f"Requested {latent_dim} latent dimensions, but PCA has only "
+                         f"{pca.components_.shape[0]} components.")
     kpms.save_pca(pca, project)
     _save_pca_scree(pca, project)
     kpms.plot_pcs(
@@ -518,13 +568,15 @@ def check_pca(
 ):
     """Save PCA diagnostics for the selected training data."""
     source = Path(source)
-    frame_keys, segments, training, parts, _, confidences, _ = _prepare_recordings(
+    frame_keys, segments, training, parts, normalization, confidences, _ = _prepare_recordings(
         source, fps=fps, stride=stride, train_seconds=train_seconds, **recording_options,
     )
     del frame_keys, segments
     import keypoint_moseq as kpms
 
     project = _create_run_directory(source, runs_dir)
+    _save_preprocessing(project, normalization, fps=fps, stride=stride,
+                        train_seconds=train_seconds, **recording_options)
     _prepare_model(kpms, project, training, parts, anterior, posterior, fps / stride,
                    latent_dim, skeleton_edges, nan_warning_threshold=nan_warning_threshold,
                    confidences=confidences,
@@ -753,7 +805,7 @@ def _plot_noise_calibration(bins, estimates, project):
 
 
 @contextmanager
-def _report_sampler_nans(stage, kappa):
+def _report_sampler_nans(stage, kappa=None):
     warning_prefix = "Early termination of fitting: NaNs encountered"
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message=rf"\s*{warning_prefix}\b", category=UserWarning)
@@ -762,18 +814,20 @@ def _report_sampler_nans(stage, kappa):
         except UserWarning as exc:
             if not str(exc).lstrip().startswith(warning_prefix):
                 raise
-            logger.warning("%s at kappa %.6g: %s", stage, kappa, str(exc).strip())
-            raise ValueError(f"{stage} stopped because the sampler encountered NaNs (kappa {kappa:.6g}).") from exc
+            description = stage if kappa is None else f"{stage} (kappa {kappa:.6g})"
+            logger.warning("%s: %s", description, str(exc).strip())
+            raise SamplerNaNError(f"{description} stopped because the sampler encountered NaNs.") from exc
 
 
 def _fit_model(
     kpms, project, config, data, metadata, pca, *, kappa, ar_kappa_factor,
     ar_iters, fit_iters, parallel, verbose, ar_only=False, model_name=None, save_every=-1,
+    seed=0,
 ):
     ar_kappa = kappa if ar_only else kappa * ar_kappa_factor
     if not all(np.isfinite(value) and value > 0 for value in (kappa, ar_kappa)):
         raise ValueError("AR and full-model kappa must be finite and positive.")
-    model = kpms.init_model(data, metadata=metadata, pca=pca, **config)
+    model = kpms.init_model(data, metadata=metadata, pca=pca, seed=seed, **config)
     model = kpms.update_hypparams(model, kappa=ar_kappa)
     options = {
         **config,
@@ -809,12 +863,87 @@ def _fit_model(
     return model
 
 
-def _save_fit_metrics(kpms, project, model, data, iteration, fps, metrics):
+def _fit_models(kpms, project, config, data, metadata, pca, *, num_models=1, seed=0, **options):
+    """Fit seeds on identical data/PCA, then select one completed model by EML."""
+    if num_models < 1 or not 0 <= seed <= seed + num_models - 1 < 2**32:
+        raise ValueError("Provide a positive model count and seeds between 0 and 2**32 - 1.")
+    if num_models == 1:
+        model = _fit_model(kpms, project, config, data, metadata, pca,
+                           model_name="model", seed=seed, **options)
+        return model, "model", seed
+
+    records = []
+    summary_path = project / "ensemble_models.csv"
+    for current_seed in range(seed, seed + num_models):
+        name = f"model-{current_seed}"
+        row = {"model_name": name, "seed": current_seed, "status": "complete", "error": ""}
+        logger.info("Fitting ensemble model %d/%d: %s (seed %d)",
+                    len(records) + 1, num_models, name, current_seed)
+        try:
+            fitted = _fit_model(kpms, project, config, data, metadata, pca,
+                                model_name=name, seed=current_seed, **options)
+            del fitted  # Keep the checkpoints, rather than every model's arrays in memory.
+        except SamplerNaNError as exc:
+            row.update(status="failed", error=str(exc))
+            logger.warning("Excluding failed ensemble model %s from EML: %s", name, exc)
+        records.append(row)
+        pd.DataFrame(records).to_csv(summary_path, index=False)
+    completed = [row for row in records if row["status"] == "complete"]
+    if len(completed) < 2:
+        raise ValueError(f"Only {len(completed)} ensemble fits completed; EML needs at least two. "
+                         f"See {summary_path} for failures.")
+    names = [row["model_name"] for row in completed]
+    logger.info("Calculating EML scores for %d completed models", len(names))
+    scores, standard_errors = kpms.expected_marginal_likelihoods(project_dir=project, model_names=names)
+    scores, standard_errors = np.asarray(scores, dtype=float), np.asarray(standard_errors, dtype=float)
+    if scores.shape != (len(names),) or standard_errors.shape != scores.shape or not np.isfinite(scores).all():
+        raise ValueError("EML did not return a finite score for each completed model.")
+    if not np.isfinite(standard_errors).all() or (standard_errors < 0).any():
+        logger.warning("Some EML standard errors are unavailable; selection uses the finite EML scores.")
+        standard_errors = np.where(np.isfinite(standard_errors) & (standard_errors >= 0), standard_errors, np.nan)
+    best = int(np.argmax(scores))
+    for i, row in enumerate(completed):
+        row.update(eml_score=scores[i], eml_standard_error=standard_errors[i], selected=i == best)
+    summary = pd.DataFrame(records)
+    summary["selected"] = summary["selected"].fillna(False).astype(bool)
+    summary.sort_values("eml_score", ascending=False, na_position="last").to_csv(summary_path, index=False)
+    _plot_eml_scores(summary, project)
+    selected = completed[best]
+    model, _, _, _ = kpms.load_checkpoint(project, selected["model_name"])
+    logger.info("Selected %s (seed %d), EML %.6g; labeling all frames with this model",
+                selected["model_name"], selected["seed"], scores[best])
+    return model, selected["model_name"], selected["seed"]
+
+
+def _plot_eml_scores(summary, project):
+    import matplotlib.pyplot as plt
+
+    rows = summary[summary["status"] == "complete"]
+    fig, ax = plt.subplots(figsize=(max(6, len(rows) * .6), 4))
+    try:
+        x = np.arange(len(rows))
+        ax.scatter(x, rows["eml_score"], c=np.where(rows["selected"], "tab:blue", "0.7"), zorder=3)
+        valid = rows["eml_standard_error"].notna().to_numpy()
+        ax.errorbar(x[valid], rows["eml_score"].to_numpy()[valid],
+                    yerr=rows["eml_standard_error"].to_numpy()[valid], fmt="none", color="black", capsize=3)
+        ax.set(xticks=x, xticklabels=rows["model_name"], ylabel="EML score",
+               title="EML model selection (higher is better; selected model in blue)")
+        ax.tick_params(axis="x", labelrotation=45)
+        fig.tight_layout()
+        fig.savefig(project / "eml_scores.png", dpi=150)
+        fig.savefig(project / "eml_scores.pdf")
+    finally:
+        plt.close(fig)
+
+
+def _save_fit_metrics(kpms, project, model, data, iteration, fps, metrics, *, model_name="model"):
     from jax_moseq.utils import get_durations
 
     states = np.asarray(model["states"]["z"])
     mask = np.asarray(data["mask"], dtype=bool)
-    durations = get_durations(states, mask)
+    state_mask = mask[:, -states.shape[1]:]
+    durations = np.concatenate([get_durations(row[valid]) for row, valid in zip(states, state_mask)
+                                if valid.any()])
     metrics.update(
         final_iteration=iteration,
         syllables_used=int(np.unique(states[mask[:, -states.shape[1]:]]).size),
@@ -822,8 +951,8 @@ def _save_fit_metrics(kpms, project, model, data, iteration, fps, metrics):
     )
     (project / "fit_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
     kpms.plot_progress(
-        model, data, project / "model" / "checkpoint.h5", iteration,
-        project_dir=project, model_name="model", fps=fps,
+        model, data, project / model_name / "checkpoint.h5", iteration,
+        project_dir=project, model_name=model_name, fps=fps,
     )
 
 
@@ -851,10 +980,11 @@ def _label_frames(
         data, metadata = kpms.format_data(coordinates, confidences=scores, **config)
         logger.info("Labeling segments %d–%d of %d (model input shape %s)",
                     start + 1, start + len(batch), len(keys), data["Y"].shape)
-        results = kpms.apply_model(
-            model, data, metadata, num_iters=apply_iters, save_results=False,
-            ar_only=ar_only, **options,
-        )
+        with _report_sampler_nans(f"Labeling segments {start + 1}–{start + len(batch)}"):
+            results = kpms.apply_model(
+                model, data, metadata, num_iters=apply_iters, save_results=False,
+                ar_only=ar_only, **options,
+            )
         for key in batch:
             pose, rows, label_indices = segments[key]
             syllables = np.asarray(results[key]["syllable"])
@@ -903,6 +1033,131 @@ def _reindex_syllables(labels, movie_results, num_states, order=None):
     frequencies["frame_fraction"] = frequencies["frames"] / counts.sum()
     frequencies["cumulative_frame_fraction"] = frequencies["frames"].cumsum() / counts.sum()
     return ranked, frequencies, order
+
+
+def _posterior_marginals(kpms, model, data, metadata, config, *, ar_only, burn_in,
+                         num_samples, steps_per_sample, parallel, verbose):
+    options = {**config, "parallel_message_passing": parallel, "verbose": verbose}
+    if not ar_only:
+        return kpms.estimate_syllable_marginals(
+            model, data, metadata, burn_in_iters=burn_in, num_samples=num_samples,
+            steps_per_sample=steps_per_sample, return_samples=False, **options,
+        )
+
+    # The upstream marginal estimator resamples SLDS trajectories even for AR fits.
+    # AR-only instead has exact HMM marginals conditional on the fixed PC trajectory.
+    from jax_moseq.models.arhmm import stateseq_marginals
+    from jax_moseq.utils import unbatch
+
+    initialized = kpms.init_model(
+        data=data, metadata=metadata, seed=model["seed"], params=model["params"],
+        hypparams=model["hypparams"], **options,
+    )
+    marginals = np.asarray(stateseq_marginals(
+        mask=data["mask"], **initialized["states"], **initialized["params"],
+    ))
+    # Match kp-moseq's extraction convention, including the first AR-lag frames.
+    nlags = initialized["states"]["x"].shape[1] - marginals.shape[1]
+    keys, bounds = metadata
+    starts = np.minimum(bounds[:, 0] + nlags, bounds[:, 1])
+    marginals = unbatch(marginals, keys, np.stack([starts, bounds[:, 1]], axis=1))
+    return {key: np.pad(value[nlags:], ((nlags, 0), (0, 0)), mode="edge")
+            for key, value in marginals.items()}
+
+
+def _save_posterior_probabilities(
+    kpms, model, segments, config, frame_keys, stride, order, output, *, model_name,
+    model_fps, iteration, apply_batch_size=APPLY_BATCH_SIZE, parallel=None, verbose=False,
+    ar_only=False, confidences=None, burn_in=200, num_samples=100, steps_per_sample=10,
+    run_directory=None, hard_labels_path=None, labeled_mask=None,
+):
+    """Write ranked probabilities on the original frame grid; leave hard labels alone."""
+    output = Path(output)
+    if output.suffix.lower() != ".parquet":
+        raise ValueError("Probability output must end in .parquet.")
+    info_path = output.with_suffix(".json")
+    for path in (output, info_path):
+        if path.exists():
+            raise FileExistsError(f"Output already exists: {path}")
+    num_states = model["params"]["pi"].shape[0]
+    order = np.asarray(order)
+    if not np.issubdtype(order.dtype, np.integer) or not np.array_equal(np.sort(order), np.arange(num_states)):
+        raise ValueError("Posterior probabilities need the saved permutation of model syllable IDs.")
+    columns = [f"syllable_{i}_probability" for i in range(num_states)]
+    if set(columns) & set(frame_keys.columns):
+        raise ValueError("Frame key names must be distinct from the probability columns.")
+    info = {
+        "model_name": model_name, "final_iteration": iteration, "model_fps": model_fps,
+        "run_directory": str(Path(run_directory).resolve()) if run_directory is not None else None,
+        "hard_labels_path": str(Path(hard_labels_path).resolve()) if hard_labels_path is not None else None,
+        "method": "exact_arhmm_marginals" if ar_only else "slds_posterior_averaging",
+        "burn_in_iters": None if ar_only else burn_in,
+        "num_samples": None if ar_only else num_samples,
+        "steps_per_sample": None if ar_only else steps_per_sample,
+        "apply_batch_size": apply_batch_size, "parallel_message_passing": parallel,
+        "frame_keys": list(frame_keys.columns), "syllable_order": order.tolist(),
+        "probability_columns": columns, "rows": len(frame_keys),
+        "modeled_rows": sum(len(rows) if labeled_mask is None else int(labeled_mask[rows].sum())
+                            for _, rows, _ in segments.values()),
+        "frame_mapping": "Repeat each model frame over source frames until the next model frame; "
+                         "excluded/unmodeled rows have null probabilities.",
+    }
+    logger.info("Estimating %s for %d segments: %s", info["method"], len(segments), output)
+    schema = pa.Table.from_pandas(frame_keys.iloc[:0], preserve_index=False).schema
+    for column in columns:
+        schema = schema.append(pa.field(column, pa.float32()))
+    schema = schema.with_metadata({**(schema.metadata or {}),
+                                  b"markolab_segment.posterior": json.dumps(info).encode()})
+    keys = sorted(segments, key=lambda key: len(segments[key][0]))
+    with TemporaryDirectory(prefix=".kpms-posterior-", dir=output.parent) as staging:
+        staging = Path(staging)
+        # Disk-backed storage keeps the full frames × syllables matrix out of RAM.
+        probabilities = np.memmap(staging / "probabilities.dat", mode="w+", dtype=np.float32,
+                                   shape=(len(frame_keys), num_states))
+        try:
+            probabilities[:] = np.nan
+            for start in range(0, len(keys), apply_batch_size):
+                batch = keys[start:start + apply_batch_size]
+                coordinates = {key: segments[key][0] for key in batch}
+                scores = {key: confidences[key] for key in batch} if confidences else None
+                data, metadata = kpms.format_data(coordinates, confidences=scores, **config)
+                logger.info("Posterior segments %d–%d of %d (model input shape %s)",
+                            start + 1, start + len(batch), len(keys), data["Y"].shape)
+                with _report_sampler_nans(f"Posterior segments {start + 1}–{start + len(batch)}"):
+                    marginals = _posterior_marginals(
+                        kpms, model, data, metadata, config, ar_only=ar_only, burn_in=burn_in,
+                        num_samples=num_samples, steps_per_sample=steps_per_sample,
+                        parallel=parallel, verbose=verbose,
+                    )
+                for key in batch:
+                    pose, rows, indices = segments[key]
+                    values = np.asarray(marginals[key], dtype=np.float32)
+                    if (values.shape != (len(pose), num_states) or not np.isfinite(values).all()
+                            or (values < 0).any() or (values > 1 + 1e-5).any()
+                            or not np.allclose(values.sum(axis=1), 1, atol=1e-4)):
+                        raise ValueError(f"Invalid posterior probabilities for {key}; expected finite rows summing to one.")
+                    values = values[:, order]
+                    values = (np.repeat(values, stride, axis=0)[:len(rows)]
+                              if indices is None else values[indices])
+                    if labeled_mask is not None:
+                        keep = labeled_mask[rows]
+                        rows, values = rows[keep], values[keep]
+                    probabilities[rows] = values
+            with ParquetWriter(staging / output.name, schema) as writer:
+                for start in range(0, len(frame_keys), 100_000):
+                    stop = min(start + 100_000, len(frame_keys))
+                    chunk = pd.concat([
+                        frame_keys.iloc[start:stop].reset_index(drop=True),
+                        pd.DataFrame(probabilities[start:stop], columns=columns),
+                    ], axis=1)
+                    writer.write_table(pa.Table.from_pandas(chunk, schema=schema, preserve_index=False))
+            (staging / info_path.name).write_text(json.dumps(info, indent=2) + "\n")
+            output.hardlink_to(staging / output.name)
+            info_path.hardlink_to(staging / info_path.name)
+        finally:
+            del probabilities
+    logger.info("Saved framewise probabilities to %s and settings/ID mapping to %s", output, info_path)
+    return output
 
 
 def _save_syllable_quality(project, labels, durations, fps):
@@ -1031,21 +1286,45 @@ def fit_syllables(
     syllable_movies=False, syllable_movie_grid=SYLLABLE_MOVIE_GRID, movie_include_tail=False,
     nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False,
     error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT,
-    added_noise_level=ADDED_NOISE_LEVEL, **recording_options,
+    added_noise_level=ADDED_NOISE_LEVEL, num_models=1, seed=0, save_every=100,
+    posterior_average=False, posterior_only=False, posterior_output=None,
+    posterior_burn_in=200, posterior_samples=100, posterior_steps_per_sample=10,
+    **recording_options,
 ):
     """Fit syllables and write them with the chosen frame keys to a Parquet file."""
     source = Path(source)
+    default_output = output is None
     output = Path(output) if output is not None else None
     if output is None and apply_checkpoint is not None:
         output = Path(apply_checkpoint) / "syllables.parquet"
-    if output is not None and output.exists():
+    if posterior_only and apply_checkpoint is None:
+        raise ValueError("--posterior-only requires --apply-checkpoint.")
+    if posterior_only and (syllable_movies or movie_include_tail):
+        raise ValueError("--posterior-only preserves existing movies; omit the movie options.")
+    posterior_average = posterior_average or posterior_only
+    if posterior_output is not None:
+        if not posterior_average:
+            raise ValueError("--posterior-output requires --posterior-average or --posterior-only.")
+        posterior_output = Path(posterior_output)
+        if posterior_output.suffix.lower() != ".parquet":
+            raise ValueError("Probability output must end in .parquet.")
+        if output is not None and posterior_output.resolve() == output.resolve():
+            raise ValueError("Probability output must be separate from the hard-label output.")
+        for path in (posterior_output, posterior_output.with_suffix(".json")):
+            if path.exists():
+                raise FileExistsError(f"Output already exists: {path}")
+    if posterior_average and (posterior_burn_in < 0 or posterior_samples < 1 or posterior_steps_per_sample < 1):
+        raise ValueError("Posterior burn-in must be nonnegative; sample count and steps per sample must be positive.")
+    if output is not None and output.exists() and not posterior_only:
         raise FileExistsError(f"Output already exists: {output}")
-    if syllable_key in (session_key, timestamp_key):
-        raise ValueError("The syllable column must be distinct from the session and timestamp columns.")
     if apply_batch_size < 1:
         raise ValueError("Application batch size must be at least 1.")
     if movie_include_tail and not syllable_movies:
         raise ValueError("--movie-include-tail requires --syllable-movies.")
+    if num_models < 1 or not 0 <= seed <= seed + num_models - 1 < 2**32:
+        raise ValueError("Provide a positive model count and seeds between 0 and 2**32 - 1.")
+    if apply_checkpoint is not None and num_models != 1:
+        raise ValueError("--num-models applies to new fits; checkpoint labeling reuses its selected model.")
     import keypoint_moseq as kpms
 
     parallel = False if serial else None
@@ -1056,8 +1335,26 @@ def fit_syllables(
             raise ValueError("Checkpoint application writes diagnostics to the existing run directory.")
         project = Path(apply_checkpoint)
         metrics = json.loads((project / "fit_metrics.json").read_text())
+        model_name = metrics.get("model_name", "model")
+        if posterior_only and default_output and metrics.get("syllables_output"):
+            output = Path(metrics["syllables_output"])
+        if posterior_only:
+            syllable_key = metrics.get("syllable_key", syllable_key)
         if Path(metrics["source"]).resolve() != source.resolve():
             raise ValueError("SOURCE must match the source of the completed fit.")
+        recipe_path = project / "preprocessing.json"
+        if recipe_path.exists():
+            recipe = json.loads(recipe_path.read_text())
+            fps, stride = recipe.pop("fps"), recipe.pop("stride")
+            session_key, timestamp_key = recipe.pop("session_key"), recipe.pop("timestamp_key")
+            if recipe.get("since") is not None:
+                recipe["since"] = datetime.fromisoformat(recipe["since"])
+            recording_options.update(recipe)
+            model_fps = fps / stride
+            logger.info("Restored the checkpoint's preprocessing, frame rate, and frame keys from %s", recipe_path)
+        else:
+            logger.warning("Legacy checkpoint has no preprocessing.json; verify frame keys, coordinate template, "
+                           "frame rate, and gap settings against the original command.")
         config = kpms.load_config(project)
         config.setdefault("added_noise_level", metrics.get("added_noise_level", ADDED_NOISE_LEVEL))
         if not np.isfinite(config["added_noise_level"]) or config["added_noise_level"] < 0:
@@ -1078,26 +1375,37 @@ def fit_syllables(
         normalization = metrics.get("size_normalization")
         if normalization is not None:
             recording_options.update(normalization, size_normalize=True)
-            if recording_options.get("since") is None and metrics.get("since") is not None:
-                recording_options["since"] = datetime.fromisoformat(metrics["since"])
         elif recording_options.get("size_normalize"):
             raise ValueError("--size-normalize requires a size-normalized checkpoint.")
+        if recording_options.get("since") is None and metrics.get("since") is not None:
+            recording_options["since"] = datetime.fromisoformat(metrics["since"])
         recording_options.update(bodyparts=config["bodyparts"], include_tail=False, train_seconds=None)
         for option in ("interpolate_gap_frames", "skip_start_seconds"):
             if recording_options.get(option) is None:
                 recording_options[option] = metrics.get(option, 0)
 
+    if syllable_key in (session_key, timestamp_key):
+        raise ValueError("The syllable column must be distinct from the session and timestamp columns.")
     (sidecar, segments, training, parts, normalization,
      confidences, display_coordinates) = _prepare_recordings(
         source, session_key=session_key, timestamp_key=timestamp_key,
         fps=fps, stride=stride, movie_include_tail=movie_include_tail, **recording_options,
     )
+    labeled_mask = None
+    if posterior_only and output.exists():
+        original = pd.read_parquet(output, columns=[session_key, timestamp_key, syllable_key])
+        if not original[[session_key, timestamp_key]].equals(sidecar):
+            raise ValueError("Existing hard-label frame keys differ from SOURCE/preprocessing; "
+                             "cannot align posterior probabilities.")
+        labeled_mask = original[syllable_key].notna().to_numpy()
     if apply_checkpoint is None:
         training_frames = sum(map(len, training.values()))
         if kappa is None:
             kappa = training_frames
             logger.debug("Defaulted kappa to %d sampled training frames", kappa)
         project = _create_run_directory(output if output is not None else source, runs_dir)
+        _save_preprocessing(project, normalization, fps=fps, stride=stride, session_key=session_key,
+                            timestamp_key=timestamp_key, **recording_options)
         if output is None:
             output = project / "syllables.parquet"
         config, data, metadata, pca = _prepare_model(
@@ -1110,16 +1418,19 @@ def fit_syllables(
             added_noise_level=added_noise_level,
         )
         del training
-        model = _fit_model(
+        model, model_name, selected_seed = _fit_models(
             kpms, project, config, data, metadata, pca, kappa=kappa,
             ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
-            parallel=parallel, verbose=verbose, ar_only=ar_only, model_name="model",
+            parallel=parallel, verbose=verbose, ar_only=ar_only, num_models=num_models, seed=seed,
+            save_every=save_every,
         )
         full_iters = 0 if ar_only else fit_iters
+        iteration = ar_iters + full_iters
         since = recording_options.get("since")
-        _save_fit_metrics(kpms, project, model, data, ar_iters + full_iters, model_fps, {
+        _save_fit_metrics(kpms, project, model, data, iteration, model_fps, {
             "source": str(source.resolve()),
             "syllables_output": str(output.resolve()),
+            "syllable_key": syllable_key,
             "training_frames": training_frames,
             "model_fps": model_fps,
             "sigmasq_loc": float(config["cen_hypparams"]["sigmasq_loc"]),
@@ -1127,6 +1438,8 @@ def fit_syllables(
             "confidence_threshold": config["confidence_threshold"],
             "error_estimator": config["error_estimator"],
             "added_noise_level": float(config["added_noise_level"]),
+            "model_name": model_name, "num_models": num_models,
+            "seed": seed, "selected_seed": selected_seed,
             "interpolate_gap_frames": recording_options.get("interpolate_gap_frames") or 0,
             "skip_start_seconds": recording_options.get("skip_start_seconds") or 0,
             "latent_dim": latent_dim,
@@ -1134,53 +1447,78 @@ def fit_syllables(
             "kappa": kappa,
             "ar_iterations": ar_iters,
             "full_model_iterations": full_iters,
+            "checkpoint_interval": save_every,
             "ar_only": ar_only,
             "size_normalization": normalization,
             "since": pd.Timestamp(since).isoformat() if since is not None else None,
-        })
+        }, model_name=model_name)
         del data, metadata, pca
     else:
         del training
-        model, _, _, iteration = kpms.load_checkpoint(project, "model")
+        model, _, _, iteration = kpms.load_checkpoint(project, model_name)
         if iteration != metrics["final_iteration"]:
             raise ValueError("The checkpoint does not match the completed fit iteration.")
-        logger.info("Applying checkpoint at iteration %d from %s", iteration, project)
-    labels, durations, movie_coordinates, movie_results = _label_frames(
-        kpms, model, segments, config, len(sidecar), stride, apply_iters, apply_parallel, verbose,
-        apply_batch_size=apply_batch_size, syllable_movies=syllable_movies, ar_only=ar_only,
-        confidences=confidences,
-        display_coordinates=display_coordinates,
-    )
+        logger.info("Applying %s checkpoint at iteration %d from %s", model_name, iteration, project)
     order = metrics.get("syllable_order") if apply_checkpoint is not None else None
-    labels, frequencies, order = _reindex_syllables(
-        labels, movie_results, model["params"]["pi"].shape[0], order=order,
-    )
-    frequency_path = project / f"{output.stem}_frequencies.csv"
-    frequencies.to_csv(frequency_path, index=False)
-    logger.info("Using frequency-ranked syllable IDs for %d observed syllables",
-                int((frequencies["frames"] > 0).sum()))
-    logger.info("Saved model IDs, frame counts, and cumulative coverage to %s", frequency_path)
-    if apply_checkpoint is None:
-        metrics_path = project / "fit_metrics.json"
-        metrics = json.loads(metrics_path.read_text())
-        metrics["syllable_order"] = order.tolist()
-        metrics_path.write_text(json.dumps(metrics, indent=2) + "\n")
-    sidecar[syllable_key] = labels
-    _save_syllable_quality(project, labels, durations, model_fps)
-    with TemporaryDirectory(prefix=".kpms-output-", dir=output.parent) as staging:
-        temporary_output = Path(staging) / output.name
-        sidecar.to_parquet(temporary_output, index=False)
-        output.hardlink_to(temporary_output)
-    labeled = int(sidecar[syllable_key].count())
-    logger.info("Wrote %s (%s labeled, %s unlabeled rows)",
-                output, f"{labeled:,}", f"{len(sidecar) - labeled:,}")
-    if syllable_movies:
-        movie_dir = project / f"{output.stem}_movies" if apply_checkpoint is not None else None
-        _save_syllable_movies(
-            kpms, project, movie_coordinates, movie_results, config, model_fps, syllable_movie_grid,
-            output_dir=movie_dir,
-            bodyparts=list(dict.fromkeys((*parts, *TAIL_PARTS))) if movie_include_tail else None,
+    if posterior_only:
+        if order is None:
+            frequency_path = project / f"{output.stem}_frequencies.csv"
+            if not frequency_path.exists():
+                raise ValueError("Posterior-only needs a saved syllable order or frequency mapping. "
+                                 "Apply the checkpoint to a new hard-label output first.")
+            order = pd.read_csv(frequency_path).sort_values("syllable")["model_syllable"].to_numpy()
+    else:
+        labels, durations, movie_coordinates, movie_results = _label_frames(
+            kpms, model, segments, config, len(sidecar), stride, apply_iters, apply_parallel, verbose,
+            apply_batch_size=apply_batch_size, syllable_movies=syllable_movies, ar_only=ar_only,
+            confidences=confidences,
+            display_coordinates=display_coordinates,
         )
+        labels, frequencies, order = _reindex_syllables(
+            labels, movie_results, model["params"]["pi"].shape[0], order=order,
+        )
+        frequency_path = project / f"{output.stem}_frequencies.csv"
+        frequencies.to_csv(frequency_path, index=False)
+        logger.info("Using frequency-ranked syllable IDs for %d observed syllables",
+                    int((frequencies["frames"] > 0).sum()))
+        logger.info("Saved model IDs, frame counts, and cumulative coverage to %s", frequency_path)
+        if apply_checkpoint is None:
+            metrics_path = project / "fit_metrics.json"
+            metrics = json.loads(metrics_path.read_text())
+            metrics["syllable_order"] = order.tolist()
+            metrics_path.write_text(json.dumps(metrics, indent=2) + "\n")
+        sidecar[syllable_key] = labels
+        labeled_mask = ~labels.isna()
+        _save_syllable_quality(project, labels, durations, model_fps)
+        with TemporaryDirectory(prefix=".kpms-output-", dir=output.parent) as staging:
+            temporary_output = Path(staging) / output.name
+            sidecar.to_parquet(temporary_output, index=False)
+            output.hardlink_to(temporary_output)
+        labeled = int(sidecar[syllable_key].count())
+        logger.info("Wrote %s (%s labeled, %s unlabeled rows)",
+                    output, f"{labeled:,}", f"{len(sidecar) - labeled:,}")
+        if syllable_movies:
+            movie_dir = project / f"{output.stem}_movies" if apply_checkpoint is not None else None
+            _save_syllable_movies(
+                kpms, project, movie_coordinates, movie_results, config, model_fps, syllable_movie_grid,
+                output_dir=movie_dir,
+                bodyparts=list(dict.fromkeys((*parts, *TAIL_PARTS))) if movie_include_tail else None,
+            )
+
+    if posterior_average:
+        probability_path = (posterior_output if posterior_output is not None
+                            else project / f"{output.stem}_probabilities.parquet")
+        _save_posterior_probabilities(
+            kpms, model, segments, config, sidecar[[session_key, timestamp_key]], stride, order,
+            probability_path, model_name=model_name, model_fps=model_fps, iteration=iteration,
+            apply_batch_size=apply_batch_size, parallel=apply_parallel, verbose=verbose,
+            ar_only=ar_only, confidences=confidences, burn_in=posterior_burn_in,
+            num_samples=posterior_samples, steps_per_sample=posterior_steps_per_sample,
+            run_directory=project, hard_labels_path=output,
+            labeled_mask=labeled_mask,
+        )
+        if posterior_only:
+            return probability_path
 
     return output
 
@@ -1192,7 +1530,7 @@ def scan_kappa(
     serial=False, verbose=False, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS, skeleton_edges=(),
     nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False,
     error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT,
-    added_noise_level=ADDED_NOISE_LEVEL, **recording_options,
+    added_noise_level=ADDED_NOISE_LEVEL, seed=0, **recording_options,
 ):
     """Compare syllable durations and return the timestamped run directory."""
     source = Path(source)
@@ -1204,7 +1542,7 @@ def scan_kappa(
     if len(kappas) < 2 or not all(np.isfinite(k) and k > 0 for k in kappas):
         raise ValueError("Provide at least two distinct, finite, positive kappa values.")
 
-    frame_keys, segments, training, parts, _, confidences, _ = _prepare_recordings(
+    frame_keys, segments, training, parts, normalization, confidences, _ = _prepare_recordings(
         source, fps=fps, stride=stride, train_seconds=train_seconds, **recording_options
     )
     del frame_keys, segments
@@ -1215,6 +1553,8 @@ def scan_kappa(
     parallel = False if serial else None
     prefix = "kappa"
     project = _create_run_directory(source, runs_dir)
+    _save_preprocessing(project, normalization, fps=fps, stride=stride,
+                        train_seconds=train_seconds, **recording_options)
     config, data, metadata, pca = _prepare_model(
         kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges,
         nan_warning_threshold=nan_warning_threshold,
@@ -1232,6 +1572,7 @@ def scan_kappa(
             ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
             parallel=parallel, verbose=verbose, ar_only=ar_only,
             model_name=f"{prefix}-{kappa}", save_every=5,
+            seed=seed,
         )
     figure, median_frames = kpms.plot_kappa_scan(kappas, project, prefix)
     durations = np.asarray(median_frames) / model_fps
@@ -1246,6 +1587,7 @@ def scan_kappa(
         "error_slope": config["error_estimator"]["slope"],
         "error_intercept": config["error_estimator"]["intercept"],
         "added_noise_level": float(config["added_noise_level"]),
+        "seed": seed,
         "median_duration_frames": median_frames,
         "median_duration_seconds": durations,
         "target_duration_seconds": target_duration,

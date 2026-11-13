@@ -74,6 +74,45 @@ class ConfidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Confidence threshold"):
             self.prepare(confidence_threshold=np.nan)
 
+    def test_vehicle_scale_is_fixed_across_treatments_and_all_xyz_axes(self):
+        # A drug-induced width change must survive normalization.
+        self.frames.loc[self.frames.session == "doi", "left_shoulder_z_mm"] += 3
+        _, segments, _, _, normalization, _, _ = self.prepare(size_normalize=True)
+        for recording, (_, group) in enumerate(self.frames.groupby("session_uuid", sort=False)):
+            raw = group[[f"{p}_{a}_mm" for p in self.parts for a in "xyz"]].to_numpy().reshape(-1, 4, 3)
+            pose = segments[f"recording_{recording}_segment_0"][0]
+            factor = normalization["size_factors"][group.subject.iloc[0]]
+            # Compare landmark offsets, including the drug-induced Z change.
+            np.testing.assert_allclose(pose[-1] - pose[-1, 1],
+                                       (raw[-1] - raw[-1, 1]) * factor)
+        with self.assertRaisesRegex(ValueError, "finite and positive"):
+            self.prepare(size_normalize=True, size_factors={"a": -1., "b": 1.})
+
+    def test_training_clip_with_no_observed_landmark_is_skipped(self):
+        _, segments, training, _, _, _, _ = self.prepare(train_seconds=.6)
+        self.assertIn("recording_0_segment_0", segments)
+        self.assertNotIn("recording_0_segment_0_clip_0", training)
+        self.assertIn("recording_0_segment_0_clip_1", training)
+        self.assertTrue(all(np.isfinite(pose).all(axis=2).any(axis=0).all()
+                            for pose in training.values()))
+
+    def test_tolerated_timestamp_gaps_preserve_the_model_clock(self):
+        selected = (self.frames.session_uuid == "a-doi") & (self.frames.timestamp >= .3)
+        self.frames.loc[selected, "timestamp"] += .1
+        _, segments, _, _, _, scores, _ = self.prepare()
+        key = "recording_1_segment_0"
+        pose, rows, indices = segments[key]
+        self.assertEqual((len(pose), len(rows)), (25, 24))
+        self.assertTrue(np.isnan(pose[3]).all())
+        self.assertTrue((scores[key][3] == 0).all())
+        np.testing.assert_array_equal(indices[:5], [0, 1, 2, 4, 5])
+
+    def test_partial_xyz_observation_is_masked_as_one_keypoint(self):
+        self.frames.loc[24, "left_shoulder_x_mm"] = np.nan
+        _, segments, _, _, _, scores, _ = self.prepare()
+        self.assertTrue(np.isnan(segments["recording_1_segment_0"][0][0, 0]).all())
+        self.assertEqual(scores["recording_1_segment_0"][0, 0], 0)
+
     def test_confidences_follow_gap_grid_and_training_clips(self):
         times = np.array([0, .1, .2, .5, .6, .7, .8])
         pose = np.arange(7 * 4 * 3, dtype=float).reshape(7, 4, 3)
