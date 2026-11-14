@@ -213,6 +213,12 @@ def _sampler_options(command):
               help="SLDS inference iterations between posterior samples.")
 @click.option("--syllable-movies", is_flag=True,
               help="Save top-down and side-view grid movies for every observed syllable.")
+@click.option("--consensus-movies", is_flag=True,
+              help="Also render movies from posterior-maximum labels in a separate directory. "
+                   "Enables posterior averaging and the current movies for new fits. "
+                   "With --posterior-only, reuses saved probabilities and preserves existing movies.")
+@click.option("--consensus-movie-dir", type=click.Path(file_okay=False, path_type=Path),
+              help="Consensus movie directory. Defaults to the current movie directory plus _consensus.")
 @click.option("--movie-include-tail", is_flag=True,
               help="Show tail landmarks in syllable movies without adding them to the model. "
                    "Also works with --apply-checkpoint.")

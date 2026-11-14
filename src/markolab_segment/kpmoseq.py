@@ -15,7 +15,7 @@ import warnings
 import numpy as np
 import pandas as pd
 import pyarrow as pa
-from pyarrow.parquet import ParquetWriter, read_schema
+from pyarrow.parquet import ParquetFile, ParquetWriter, read_schema
 
 logger = logging.getLogger(__name__)
 
@@ -1160,6 +1160,123 @@ def _save_posterior_probabilities(
     return output
 
 
+def _movie_geometry(pose, parts, config):
+    """Torso center and anatomical heading, for rendering without rerunning inference."""
+    groups = [
+        [i for i, part in enumerate(parts) if part in TORSO_PARTS] or list(range(len(parts))),
+        [parts.index(part) for part in config.get("anterior_bodyparts", ANTERIOR) if part in parts],
+        [parts.index(part) for part in config.get("posterior_bodyparts", POSTERIOR) if part in parts],
+    ]
+    means = []
+    for indices in groups:
+        points = pose[:, indices]
+        count = np.isfinite(points).sum(axis=1)
+        mean = np.full((len(pose), 3), np.nan)
+        np.divide(np.nansum(points, axis=1), count, out=mean, where=count > 0)
+        means.append(mean)
+    center, anterior, posterior = means
+    direction = anterior[:, :2] - posterior[:, :2]
+    heading = np.arctan2(direction[:, 1], direction[:, 0])
+    heading[np.linalg.norm(direction, axis=1) < 1e-6] = np.nan
+    timeline = np.arange(len(pose))
+    for axis in range(3):
+        valid = np.isfinite(center[:, axis])
+        if not valid.any():
+            raise ValueError("Movie coordinates have no finite torso center.")
+        center[:, axis] = np.interp(timeline, timeline[valid], center[valid, axis])
+    valid = np.isfinite(heading)
+    heading = np.interp(timeline, timeline[valid], np.unwrap(heading[valid])) if valid.any() else np.zeros(len(pose))
+    return center, heading
+
+
+def _save_consensus_movies(
+    kpms, project, segments, frame_keys, probability_path, config, fps, stride, order, *,
+    model_name, iteration, output_dir, grid=SYLLABLE_MOVIE_GRID, bodyparts=None,
+    display_coordinates=None, movie_coordinates=None, movie_results=None,
+):
+    """Decode saved probabilities for display only, keeping the fit's ranked state IDs."""
+    output_dir = Path(output_dir)
+    if output_dir.exists():
+        raise FileExistsError(f"Consensus movie directory already exists: {output_dir}")
+    probability_file = ParquetFile(probability_path)
+    metadata = probability_file.schema_arrow.metadata or {}
+    if b"markolab_segment.posterior" not in metadata:
+        raise ValueError("Consensus movies require probabilities saved by this CLI, including their ID mapping.")
+    info = json.loads(metadata[b"markolab_segment.posterior"])
+    if (info["model_name"] != model_name or info["final_iteration"] != iteration
+            or info["syllable_order"] != list(order) or not np.isclose(info["model_fps"], fps)
+            or info["frame_keys"] != list(frame_keys.columns)):
+        raise ValueError("Saved probabilities do not match the selected checkpoint, state IDs, or frame rate.")
+    columns = [f"syllable_{i}_probability" for i in range(len(order))]
+    if info["probability_columns"] != columns or probability_file.metadata.num_rows != len(frame_keys):
+        raise ValueError("Saved probabilities do not match the expected columns or number of source frames.")
+    labels = np.full(len(frame_keys), -1, dtype=np.int32)
+    confidence = np.full(len(frame_keys), np.nan, dtype=np.float32)
+    offset = 0
+    for batch in probability_file.iter_batches(batch_size=100_000, columns=[*frame_keys.columns, *columns]):
+        frame = batch.to_pandas()
+        stop = offset + len(frame)
+        if not frame[list(frame_keys.columns)].equals(frame_keys.iloc[offset:stop].reset_index(drop=True)):
+            raise ValueError("Saved posterior frame keys differ from SOURCE/preprocessing.")
+        values = frame[columns].to_numpy(dtype=np.float32)
+        valid = ~np.isnan(values).all(axis=1)
+        if (not np.isfinite(values[valid]).all() or (values[valid] < 0).any()
+                or (values[valid] > 1 + 1e-5).any()
+                or not np.allclose(values[valid].sum(axis=1), 1, atol=1e-4)):
+            raise ValueError("Saved posterior probabilities contain invalid rows.")
+        rows = offset + np.flatnonzero(valid)
+        labels[rows] = values[valid].argmax(axis=1)
+        confidence[rows] = values[valid].max(axis=1)
+        offset = stop
+
+    parts = list(config["use_bodyparts"] if "use_bodyparts" in config else config["bodyparts"])
+    coordinates, results = {}, {}
+    for key, (pose, rows, indices) in segments.items():
+        indices = np.arange(len(rows)) // stride if indices is None else indices
+        available = labels[rows] >= 0
+        model_indices, first = np.unique(indices[available], return_index=True)
+        sampled_rows = rows[available][first]
+        sampled_labels = np.full(len(pose), -1, dtype=np.int32)
+        sampled_confidence = np.full(len(pose), np.nan, dtype=np.float32)
+        sampled_labels[model_indices], sampled_confidence[model_indices] = labels[sampled_rows], confidence[sampled_rows]
+        # A saved source-frame file can lack an entirely dropped model time step.
+        # Split there instead of inventing probabilities or joining bouts across it.
+        edges = np.flatnonzero(np.diff(np.r_[False, sampled_labels >= 0, False]))
+        if not len(edges):
+            continue
+        if movie_results and key in movie_results:
+            center, heading = movie_results[key]["centroid"], movie_results[key]["heading"]
+        else:
+            center, heading = _movie_geometry(pose, parts, config)
+        display = (movie_coordinates or {}).get(key, (display_coordinates or {}).get(key, pose))
+        for start, stop in zip(edges[::2], edges[1::2]):
+            name = f"{key}_consensus_{start}"
+            coordinates[name] = display[start:stop]
+            results[name] = {
+                "syllable": sampled_labels[start:stop], "posterior_probability": sampled_confidence[start:stop],
+                "centroid": center[start:stop], "heading": heading[start:stop],
+                "source_segment": key, "model_offset": int(start),
+            }
+    if not results:
+        raise ValueError("No posterior-labeled frames are available for consensus movies.")
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".kpms-consensus-", dir=output_dir.parent) as staging:
+        staged_movies = Path(staging) / "movies"
+        staged_movies.mkdir()
+        _save_syllable_movies(kpms, project, coordinates, results, config, fps, grid,
+                              output_dir=staged_movies, bodyparts=bodyparts)
+        (staged_movies / "consensus.json").write_text(json.dumps({
+            "probabilities": str(Path(probability_path).resolve()), "model_name": model_name,
+            "syllable_order": list(map(int, order)), "decoding": "framewise posterior argmax; no smoothing",
+            "confidence": "mean assigned-syllable posterior probability over each sampled bout",
+            "sampling": "same random bout sampling as standard movies; no confidence filtering",
+            "missing_probabilities": "split sequences at model time steps without saved probabilities",
+            "grid": list(grid), "fps": fps,
+        }, indent=2) + "\n")
+        staged_movies.rename(output_dir)
+    logger.info("Saved consensus movies separately to %s", output_dir)
+
+
 def _save_syllable_quality(project, labels, durations, fps):
     import matplotlib.pyplot as plt
 
@@ -1203,8 +1320,8 @@ def _save_syllable_movies(kpms, project, coordinates, results, config, fps, grid
 
     bodyparts = config["use_bodyparts"] if bodyparts is None else bodyparts
     torso = [index for index, part in enumerate(bodyparts) if part in TORSO_PARTS]
-    anterior = [bodyparts.index(part) for part in ANTERIOR if part in bodyparts]
-    posterior = [bodyparts.index(part) for part in POSTERIOR if part in bodyparts]
+    anterior = [bodyparts.index(part) for part in config.get("anterior_bodyparts", ANTERIOR) if part in bodyparts]
+    posterior = [bodyparts.index(part) for part in config.get("posterior_bodyparts", POSTERIOR) if part in bodyparts]
     skeleton = list(config["skeleton"])
     for edge in DEFAULT_SKELETON:
         if (set(edge) & set(TAIL_PARTS) and set(edge).issubset(bodyparts)
@@ -1213,6 +1330,7 @@ def _save_syllable_movies(kpms, project, coordinates, results, config, fps, grid
     edges = kpms.get_edges(bodyparts, skeleton)
     rng = np.random.default_rng(0)
     movies = {}
+    captions, examples = {}, []
     for syllable, candidates in sorted(instances.items()):
         # Prefer complete context, but retain syllables seen only at segment boundaries.
         interior = [bout for bout in candidates
@@ -1232,6 +1350,15 @@ def _save_syllable_movies(kpms, project, coordinates, results, config, fps, grid
             key, start, end = candidates[index]
             clip = np.clip(np.arange(start - before, start + after), 0, len(coordinates[key]) - 1)
             result = results[key]
+            if "posterior_probability" in result:
+                probability = float(np.mean(result["posterior_probability"][start:end]))
+                captions.setdefault(syllable, {})[tile] = f"mean p={probability:.2f}"
+                offset = result.get("model_offset", 0)
+                examples.append({
+                    "syllable": syllable, "tile": tile, "segment": result.get("source_segment", key),
+                    "start_model_frame": start + offset, "stop_model_frame": end + offset,
+                    "mean_posterior_probability": probability,
+                })
             poses[tile], centers[tile] = _align_movie_bout(
                 coordinates[key][clip], result["centroid"][clip], torso,
                 before, result["heading"][start],
@@ -1258,7 +1385,20 @@ def _save_syllable_movies(kpms, project, coordinates, results, config, fps, grid
                 before_onset_frames=before, after_onset_frames=after,
                 edges=edges, overlay_keypoints=True,
             )
+            if syllable in captions:
+                import cv2
+
+                frames = np.asarray(frames, dtype=np.uint8).copy()
+                height, width = frames.shape[1] // movie_rows, frames.shape[2] // movie_cols
+                for tile, text in captions[syllable].items():
+                    origin = (tile % movie_cols * width + 4, tile // movie_cols * height + 16)
+                    for frame in frames:
+                        for color, thickness in (((0, 0, 0), 3), ((255, 255, 255), 1)):
+                            cv2.putText(frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, .4,
+                                        color, thickness, cv2.LINE_AA)
             kpms.write_video_clip(frames, str(view_dir / f"syllable{syllable}.mp4"), fps=fps)
+    if examples:
+        pd.DataFrame(examples).to_csv(movie_root / "examples.csv", index=False)
 
 
 def _align_movie_bout(pose, model_center, torso, onset, heading, *, anterior=(), posterior=()):
@@ -1289,19 +1429,29 @@ def fit_syllables(
     added_noise_level=ADDED_NOISE_LEVEL, num_models=1, seed=0, save_every=100,
     posterior_average=False, posterior_only=False, posterior_output=None,
     posterior_burn_in=200, posterior_samples=100, posterior_steps_per_sample=10,
+    consensus_movies=False, consensus_movie_dir=None,
     **recording_options,
 ):
     """Fit syllables and write them with the chosen frame keys to a Parquet file."""
     source = Path(source)
     default_output = output is None
+    reuse_posteriors = False
     output = Path(output) if output is not None else None
     if output is None and apply_checkpoint is not None:
         output = Path(apply_checkpoint) / "syllables.parquet"
     if posterior_only and apply_checkpoint is None:
         raise ValueError("--posterior-only requires --apply-checkpoint.")
-    if posterior_only and (syllable_movies or movie_include_tail):
-        raise ValueError("--posterior-only preserves existing movies; omit the movie options.")
-    posterior_average = posterior_average or posterior_only
+    if posterior_only and (syllable_movies or (movie_include_tail and not consensus_movies)):
+        raise ValueError("--posterior-only preserves existing movies; use --consensus-movies to add consensus movies.")
+    if consensus_movie_dir is not None:
+        if not consensus_movies:
+            raise ValueError("--consensus-movie-dir requires --consensus-movies.")
+        consensus_movie_dir = Path(consensus_movie_dir)
+        if consensus_movie_dir.exists():
+            raise FileExistsError(f"Consensus movie directory already exists: {consensus_movie_dir}")
+    if consensus_movies and not posterior_only:
+        syllable_movies = True
+    posterior_average = posterior_average or posterior_only or consensus_movies
     if posterior_output is not None:
         if not posterior_average:
             raise ValueError("--posterior-output requires --posterior-average or --posterior-only.")
@@ -1311,7 +1461,7 @@ def fit_syllables(
         if output is not None and posterior_output.resolve() == output.resolve():
             raise ValueError("Probability output must be separate from the hard-label output.")
         for path in (posterior_output, posterior_output.with_suffix(".json")):
-            if path.exists():
+            if path.exists() and not (posterior_only and consensus_movies):
                 raise FileExistsError(f"Output already exists: {path}")
     if posterior_average and (posterior_burn_in < 0 or posterior_samples < 1 or posterior_steps_per_sample < 1):
         raise ValueError("Posterior burn-in must be nonnegative; sample count and steps per sample must be positive.")
@@ -1319,8 +1469,8 @@ def fit_syllables(
         raise FileExistsError(f"Output already exists: {output}")
     if apply_batch_size < 1:
         raise ValueError("Application batch size must be at least 1.")
-    if movie_include_tail and not syllable_movies:
-        raise ValueError("--movie-include-tail requires --syllable-movies.")
+    if movie_include_tail and not (syllable_movies or consensus_movies):
+        raise ValueError("--movie-include-tail requires --syllable-movies or --consensus-movies.")
     if num_models < 1 or not 0 <= seed <= seed + num_models - 1 < 2**32:
         raise ValueError("Provide a positive model count and seeds between 0 and 2**32 - 1.")
     if apply_checkpoint is not None and num_models != 1:
@@ -1455,11 +1605,25 @@ def fit_syllables(
         del data, metadata, pca
     else:
         del training
-        model, _, _, iteration = kpms.load_checkpoint(project, model_name)
-        if iteration != metrics["final_iteration"]:
-            raise ValueError("The checkpoint does not match the completed fit iteration.")
-        logger.info("Applying %s checkpoint at iteration %d from %s", model_name, iteration, project)
+        probability_path = posterior_output or project / f"{output.stem}_probabilities.parquet"
+        reuse_posteriors = posterior_only and consensus_movies and probability_path.exists()
+        if reuse_posteriors:
+            model, iteration = None, metrics["final_iteration"]
+        else:
+            model, _, _, iteration = kpms.load_checkpoint(project, model_name)
+            if iteration != metrics["final_iteration"]:
+                raise ValueError("The checkpoint does not match the completed fit iteration.")
+            logger.info("Applying %s checkpoint at iteration %d from %s", model_name, iteration, project)
     order = metrics.get("syllable_order") if apply_checkpoint is not None else None
+    movie_coordinates, movie_results = {}, {}
+    movie_root = (project / "syllable_movies" if apply_checkpoint is None or (posterior_only and default_output)
+                  else project / f"{output.stem}_movies")
+    if consensus_movies:
+        consensus_movie_dir = consensus_movie_dir or movie_root.with_name(movie_root.name + "_consensus")
+        if consensus_movie_dir.resolve() == movie_root.resolve():
+            raise ValueError("Consensus movies need a separate directory from the current movies.")
+        if consensus_movie_dir.exists():
+            raise FileExistsError(f"Consensus movie directory already exists: {consensus_movie_dir}")
     if posterior_only:
         if order is None:
             frequency_path = project / f"{output.stem}_frequencies.csv"
@@ -1508,15 +1672,26 @@ def fit_syllables(
     if posterior_average:
         probability_path = (posterior_output if posterior_output is not None
                             else project / f"{output.stem}_probabilities.parquet")
-        _save_posterior_probabilities(
-            kpms, model, segments, config, sidecar[[session_key, timestamp_key]], stride, order,
-            probability_path, model_name=model_name, model_fps=model_fps, iteration=iteration,
-            apply_batch_size=apply_batch_size, parallel=apply_parallel, verbose=verbose,
-            ar_only=ar_only, confidences=confidences, burn_in=posterior_burn_in,
-            num_samples=posterior_samples, steps_per_sample=posterior_steps_per_sample,
-            run_directory=project, hard_labels_path=output,
-            labeled_mask=labeled_mask,
-        )
+        if reuse_posteriors:
+            logger.info("Reusing saved probabilities for consensus movies: %s", probability_path)
+        else:
+            _save_posterior_probabilities(
+                kpms, model, segments, config, sidecar[[session_key, timestamp_key]], stride, order,
+                probability_path, model_name=model_name, model_fps=model_fps, iteration=iteration,
+                apply_batch_size=apply_batch_size, parallel=apply_parallel, verbose=verbose,
+                ar_only=ar_only, confidences=confidences, burn_in=posterior_burn_in,
+                num_samples=posterior_samples, steps_per_sample=posterior_steps_per_sample,
+                run_directory=project, hard_labels_path=output,
+                labeled_mask=labeled_mask,
+            )
+        if consensus_movies:
+            _save_consensus_movies(
+                kpms, project, segments, sidecar[[session_key, timestamp_key]], probability_path,
+                config, model_fps, stride, order, model_name=model_name, iteration=iteration,
+                output_dir=consensus_movie_dir, grid=syllable_movie_grid,
+                bodyparts=list(dict.fromkeys((*parts, *TAIL_PARTS))) if movie_include_tail else None,
+                display_coordinates=display_coordinates, movie_coordinates=movie_coordinates, movie_results=movie_results,
+            )
         if posterior_only:
             return probability_path
 

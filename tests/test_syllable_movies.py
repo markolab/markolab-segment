@@ -3,7 +3,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
@@ -12,6 +12,27 @@ from markolab_segment import kpmoseq as km
 
 
 class SyllableMovieTests(unittest.TestCase):
+    def test_consensus_examples_show_bout_confidence_without_filtering(self):
+        parts = list(km.TORSO_PARTS[:4])
+        pose = np.arange(20 * 4 * 3, dtype=float).reshape(20, 4, 3)
+        results = {"r": {"syllable": np.zeros(20, dtype=int), "centroid": pose.mean(axis=1),
+                         "heading": np.zeros(20), "posterior_probability": np.full(20, .8),
+                         "source_segment": "original", "model_offset": 7}}
+        kpms, cv2 = Mock(), Mock()
+        kpms.get_syllable_instances.return_value = {0: [("r", 5, 10)]}
+        kpms.get_edges.return_value = []
+        kpms.grid_movie.return_value = np.zeros((10, 192, 192, 3), dtype=np.uint8)
+        with TemporaryDirectory() as directory, patch.dict("sys.modules", {"cv2": cv2}):
+            km._save_syllable_movies(kpms, Path(directory), {"r": pose}, results,
+                                     {"use_bodyparts": parts, "skeleton": []}, 10)
+            examples = pd.read_csv(Path(directory) / "syllable_movies/examples.csv")
+        self.assertEqual(cv2.putText.call_count, 40)  # Two views, ten frames, outlined text.
+        self.assertEqual(cv2.putText.call_args.args[1], "mean p=0.80")
+        self.assertEqual(examples.segment.tolist(), ["original"])
+        self.assertEqual((examples.start_model_frame.iloc[0], examples.stop_model_frame.iloc[0]), (12, 17))
+        self.assertAlmostEqual(examples.mean_posterior_probability.iloc[0], .8)
+        self.assertEqual(kpms.get_syllable_instances.call_args.kwargs["min_frequency"], 0)
+
     def test_all_observed_syllables_render_with_distinct_examples(self):
         parts = list(km.TORSO_PARTS[:4])
         pose = np.arange(64 * len(parts) * 3, dtype=float).reshape(64, len(parts), 3)
