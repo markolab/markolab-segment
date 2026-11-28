@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pandas as pd
 from click.testing import CliRunner
+import pyarrow.parquet as pq
 
 from markolab_segment import kpmoseq as km
 from markolab_segment.cli import cli
@@ -82,7 +83,56 @@ class ConsensusMovieTests(unittest.TestCase):
                 [0, 1, 2], model_name="model-7", iteration=550, output_dir=self.project / "consensus",
             )
 
+    def test_cli_posterior_average_with_syllable_movies_exports_both_calls_and_movie_sets(self):
+        source = self.project / "input.parquet"
+        self.frames.to_parquet(source, index=False)
+        output = self.project / "applied.parquet"
+        metrics = {"source": str(source), "model_fps": 5., "model_name": "model-7",
+                   "final_iteration": 550, "syllable_order": [2, 0, 1]}
+        (self.project / "fit_metrics.json").write_text(json.dumps(metrics))
+        self.kpms.load_config.return_value = self.config
+        self.kpms.load_checkpoint.return_value = self.model, {}, {}, 550
+        # Model states 0 and 2 tie. Their ranked IDs are 1 and 0 respectively.
+        marginals = np.tile([.45, .1, .45], (len(self.pose), 1))
+        hard = pd.array([1] * 12, dtype="Int32")
+        hard[4:6] = pd.NA
+        prepared = self.frames.copy(), self.segments, {}, self.parts, None, {}, {}
+        poses = {"r": self.pose}
+        results = {"r": {"syllable": np.ones(6, dtype=int), "centroid": self.pose.mean(axis=1),
+                         "heading": np.zeros(6)}}
+        self.kpms.get_syllable_instances.side_effect = lambda sequences, **kw: {
+            int(seq[0]): [(key, 0, len(seq))] for key, seq in sequences.items()
+        }
+        self.kpms.grid_movie.return_value = np.zeros((5, 32, 32, 3), dtype=np.uint8)
+        self.kpms.write_video_clip.side_effect = lambda frames, path, fps: Path(path).touch()
+        with patch.dict("sys.modules", {"keypoint_moseq": self.kpms, "cv2": Mock()}), \
+                patch.object(km, "_prepare_recordings", return_value=prepared), \
+                patch.object(km, "_posterior_marginals", return_value={"r": marginals}), \
+                patch.object(km, "_label_frames", return_value=(hard, [6], poses, results)) as label, \
+                patch.object(km, "_save_syllable_quality"):
+            result = CliRunner().invoke(cli, [
+                "--posterior-average", "--syllable-movies", "--apply-checkpoint", str(self.project),
+                "--output", str(output), "--syllable-key", "hard_call", "--session-key", "recording",
+                "--timestamp-key", "seconds", "--fps", "10", "--stride", "2", str(source),
+            ])
+        self.assertEqual(result.exit_code, 0, (result.output, result.exception))
+        frame = pd.read_parquet(output)
+        self.assertTrue(label.call_args.kwargs["syllable_movies"])
+        pd.testing.assert_frame_equal(frame[self.frames.columns], self.frames)
+        pd.testing.assert_series_equal(frame.hard_call, pd.Series([2] * 4 + [None] * 2 + [2] * 6,
+                                                                 dtype="Int32", name="hard_call"))
+        expected = pd.Series([0] * 4 + [None] * 2 + [0] * 6, dtype="Int32", name="consensus_syllable")
+        pd.testing.assert_series_equal(frame.consensus_syllable, expected)
+        posterior = pd.read_parquet(self.project / "applied_probabilities.parquet", columns=[expected.name])
+        pd.testing.assert_series_equal(posterior.consensus_syllable, expected)
+        for view in ("top", "side"):
+            self.assertTrue((self.project / "applied_movies" / view / "syllable2.mp4").is_file())
+            self.assertTrue((self.project / "applied_movies_consensus" / view / "syllable0.mp4").is_file())
+
     def test_existing_fit_reuses_probabilities_without_touching_original_artifacts(self):
+        # Simulate a cache made before consensus calls were exported.
+        legacy = self.project / "legacy.parquet"
+        pq.write_table(pq.read_table(self.path).drop(["consensus_syllable"]), legacy)
         source, hard_path = self.project / "input.parquet", self.project / "syllables.parquet"
         source_frames = self.frames.copy()
         xyz = np.repeat(self.pose, 2, axis=0)
@@ -103,7 +153,7 @@ class ConsensusMovieTests(unittest.TestCase):
         old_movie.parent.mkdir(parents=True)
         old_movie.write_bytes(b"original movie")
         originals = {path:path.read_bytes() for path in [old_movie, hard_path, metrics_path,
-                                                        self.path, self.path.with_suffix(".json")]}
+                                                        legacy]}
         self.kpms.load_config.return_value = self.config
         self.kpms.load_checkpoint.reset_mock()
         with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), \
@@ -111,7 +161,7 @@ class ConsensusMovieTests(unittest.TestCase):
                 patch.object(km, "_save_posterior_probabilities") as posterior, \
                 patch.object(km, "_save_syllable_movies") as render:
             km.fit_syllables(source, apply_checkpoint=self.project, posterior_only=True,
-                             posterior_output=self.path, consensus_movies=True, movie_include_tail=True)
+                             posterior_output=legacy, movie_include_tail=True)
         fit.assert_not_called()
         label.assert_not_called()
         posterior.assert_not_called()
@@ -119,6 +169,9 @@ class ConsensusMovieTests(unittest.TestCase):
         self.assertEqual(render.call_count, 1)  # The separate consensus set only.
         self.assertEqual(render.call_args.kwargs["bodyparts"], [*self.parts, *km.TAIL_PARTS])
         self.assertTrue((self.project / "syllable_movies_consensus/consensus.json").exists())
+        calls = pd.read_parquet(self.project / "syllable_movies_consensus/consensus.parquet")
+        expected = pd.read_parquet(self.path, columns=[*self.frames.columns, "consensus_syllable"])
+        pd.testing.assert_frame_equal(calls, expected)
         for path, content in originals.items():
             self.assertEqual(path.read_bytes(), content)
 

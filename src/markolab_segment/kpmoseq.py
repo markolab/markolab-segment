@@ -31,6 +31,7 @@ SUBJECT_KEY = "subject"
 TREATMENT_KEY = "session"
 VEHICLE_LABEL = "veh"
 SYLLABLE_KEY = "syllable"
+CONSENSUS_KEY = "consensus_syllable"
 SYLLABLE_MOVIE_GRID = (2, 3)
 COORDINATE_TEMPLATE = "{part}_{axis}_mm"
 CONFIDENCE_TEMPLATE = "{part}_confidence"
@@ -1065,13 +1066,19 @@ def _posterior_marginals(kpms, model, data, metadata, config, *, ar_only, burn_i
             for key, value in marginals.items()}
 
 
+def _consensus_syllables(probabilities):
+    """Pick the smallest ranked ID at the maximum. Validated rows are finite or all missing."""
+    return pd.arrays.IntegerArray(probabilities.argmax(axis=1).astype(np.int32),
+                                  np.isnan(probabilities[:, 0]))
+
+
 def _save_posterior_probabilities(
     kpms, model, segments, config, frame_keys, stride, order, output, *, model_name,
     model_fps, iteration, apply_batch_size=APPLY_BATCH_SIZE, parallel=None, verbose=False,
     ar_only=False, confidences=None, burn_in=200, num_samples=100, steps_per_sample=10,
     run_directory=None, hard_labels_path=None, labeled_mask=None,
 ):
-    """Write ranked probabilities on the original frame grid; leave hard labels alone."""
+    """Write ranked probabilities and their most likely syllable on the source frame grid."""
     output = Path(output)
     if output.suffix.lower() != ".parquet":
         raise ValueError("Probability output must end in .parquet.")
@@ -1084,8 +1091,8 @@ def _save_posterior_probabilities(
     if not np.issubdtype(order.dtype, np.integer) or not np.array_equal(np.sort(order), np.arange(num_states)):
         raise ValueError("Posterior probabilities need the saved permutation of model syllable IDs.")
     columns = [f"syllable_{i}_probability" for i in range(num_states)]
-    if set(columns) & set(frame_keys.columns):
-        raise ValueError("Frame key names must be distinct from the probability columns.")
+    if set(frame_keys.columns).intersection([CONSENSUS_KEY, *columns]):
+        raise ValueError("Frame key names must be distinct from the posterior output columns.")
     info = {
         "model_name": model_name, "final_iteration": iteration, "model_fps": model_fps,
         "run_directory": str(Path(run_directory).resolve()) if run_directory is not None else None,
@@ -1097,15 +1104,18 @@ def _save_posterior_probabilities(
         "apply_batch_size": apply_batch_size, "parallel_message_passing": parallel,
         "frame_keys": list(frame_keys.columns), "syllable_order": order.tolist(),
         "probability_columns": columns, "rows": len(frame_keys),
+        "consensus_column": CONSENSUS_KEY,
+        "consensus_decoding": "Framewise posterior argmax in ranked ID order. Ties use the smallest ID.",
         "modeled_rows": sum(len(rows) if labeled_mask is None else int(labeled_mask[rows].sum())
                             for _, rows, _ in segments.values()),
         "frame_mapping": "Repeat each model frame over source frames until the next model frame; "
                          "excluded/unmodeled rows have null probabilities.",
     }
     logger.info("Estimating %s for %d segments: %s", info["method"], len(segments), output)
-    schema = pa.Table.from_pandas(frame_keys.iloc[:0], preserve_index=False).schema
-    for column in columns:
-        schema = schema.append(pa.field(column, pa.float32()))
+    # A real frame supplies the Arrow type for object-backed recording IDs.
+    sample = pd.concat([frame_keys.iloc[:1], pd.DataFrame(columns=columns, dtype=np.float32)], axis=1)
+    sample[CONSENSUS_KEY] = pd.Series(dtype="Int32")
+    schema = pa.Schema.from_pandas(sample, preserve_index=False)
     schema = schema.with_metadata({**(schema.metadata or {}),
                                   b"markolab_segment.posterior": json.dumps(info).encode()})
     keys = sorted(segments, key=lambda key: len(segments[key][0]))
@@ -1146,10 +1156,12 @@ def _save_posterior_probabilities(
             with ParquetWriter(staging / output.name, schema) as writer:
                 for start in range(0, len(frame_keys), 100_000):
                     stop = min(start + 100_000, len(frame_keys))
+                    values = probabilities[start:stop]
                     chunk = pd.concat([
                         frame_keys.iloc[start:stop].reset_index(drop=True),
-                        pd.DataFrame(probabilities[start:stop], columns=columns),
+                        pd.DataFrame(values, columns=columns),
                     ], axis=1)
+                    chunk[CONSENSUS_KEY] = _consensus_syllables(values)
                     writer.write_table(pa.Table.from_pandas(chunk, schema=schema, preserve_index=False))
             (staging / info_path.name).write_text(json.dumps(info, indent=2) + "\n")
             output.hardlink_to(staging / output.name)
@@ -1194,7 +1206,7 @@ def _save_consensus_movies(
     model_name, iteration, output_dir, grid=SYLLABLE_MOVIE_GRID, bodyparts=None,
     display_coordinates=None, movie_coordinates=None, movie_results=None,
 ):
-    """Decode saved probabilities for display only, keeping the fit's ranked state IDs."""
+    """Render the framewise posterior calls using the fit's ranked state IDs."""
     output_dir = Path(output_dir)
     if output_dir.exists():
         raise FileExistsError(f"Consensus movie directory already exists: {output_dir}")
@@ -1225,7 +1237,7 @@ def _save_consensus_movies(
                 or not np.allclose(values[valid].sum(axis=1), 1, atol=1e-4)):
             raise ValueError("Saved posterior probabilities contain invalid rows.")
         rows = offset + np.flatnonzero(valid)
-        labels[rows] = values[valid].argmax(axis=1)
+        labels[offset:stop] = _consensus_syllables(values).to_numpy(dtype=np.int32, na_value=-1)
         confidence[rows] = values[valid].max(axis=1)
         offset = stop
 
@@ -1263,6 +1275,11 @@ def _save_consensus_movies(
     with TemporaryDirectory(prefix=".kpms-consensus-", dir=output_dir.parent) as staging:
         staged_movies = Path(staging) / "movies"
         staged_movies.mkdir()
+        if CONSENSUS_KEY not in probability_file.schema_arrow.names:
+            # Expose calls from legacy probability files without rewriting the cached inference.
+            calls = frame_keys.copy()
+            calls[CONSENSUS_KEY] = pd.arrays.IntegerArray(labels, labels < 0)
+            calls.to_parquet(staged_movies / "consensus.parquet", index=False)
         _save_syllable_movies(kpms, project, coordinates, results, config, fps, grid,
                               output_dir=staged_movies, bodyparts=bodyparts)
         (staged_movies / "consensus.json").write_text(json.dumps({
@@ -1429,7 +1446,7 @@ def fit_syllables(
     added_noise_level=ADDED_NOISE_LEVEL, num_models=1, seed=0, save_every=100,
     posterior_average=False, posterior_only=False, posterior_output=None,
     posterior_burn_in=200, posterior_samples=100, posterior_steps_per_sample=10,
-    consensus_movies=False, consensus_movie_dir=None,
+    consensus_movies=None, consensus_movie_dir=None,
     **recording_options,
 ):
     """Fit syllables and write them with the chosen frame keys to a Parquet file."""
@@ -1441,6 +1458,8 @@ def fit_syllables(
         output = Path(apply_checkpoint) / "syllables.parquet"
     if posterior_only and apply_checkpoint is None:
         raise ValueError("--posterior-only requires --apply-checkpoint.")
+    if consensus_movies is None:
+        consensus_movies = posterior_average or posterior_only
     if posterior_only and (syllable_movies or (movie_include_tail and not consensus_movies)):
         raise ValueError("--posterior-only preserves existing movies; use --consensus-movies to add consensus movies.")
     if consensus_movie_dir is not None:
@@ -1536,6 +1555,8 @@ def fit_syllables(
 
     if syllable_key in (session_key, timestamp_key):
         raise ValueError("The syllable column must be distinct from the session and timestamp columns.")
+    if posterior_average and CONSENSUS_KEY in (session_key, timestamp_key, syllable_key):
+        raise ValueError(f"{CONSENSUS_KEY!r} is reserved for posterior consensus calls.")
     (sidecar, segments, training, parts, normalization,
      confidences, display_coordinates) = _prepare_recordings(
         source, session_key=session_key, timestamp_key=timestamp_key,
@@ -1654,6 +1675,24 @@ def fit_syllables(
         sidecar[syllable_key] = labels
         labeled_mask = ~labels.isna()
         _save_syllable_quality(project, labels, durations, model_fps)
+
+    if posterior_average:
+        probability_path = posterior_output or project / f"{output.stem}_probabilities.parquet"
+        if reuse_posteriors:
+            logger.info("Reusing saved probabilities for consensus movies: %s", probability_path)
+        else:
+            _save_posterior_probabilities(
+                kpms, model, segments, config, sidecar[[session_key, timestamp_key]], stride, order,
+                probability_path, model_name=model_name, model_fps=model_fps, iteration=iteration,
+                apply_batch_size=apply_batch_size, parallel=apply_parallel, verbose=verbose,
+                ar_only=ar_only, confidences=confidences, burn_in=posterior_burn_in,
+                num_samples=posterior_samples, steps_per_sample=posterior_steps_per_sample,
+                run_directory=project, hard_labels_path=output, labeled_mask=labeled_mask,
+            )
+        if not posterior_only:
+            sidecar[CONSENSUS_KEY] = pd.read_parquet(probability_path, columns=[CONSENSUS_KEY])[CONSENSUS_KEY]
+
+    if not posterior_only:
         with TemporaryDirectory(prefix=".kpms-output-", dir=output.parent) as staging:
             temporary_output = Path(staging) / output.name
             sidecar.to_parquet(temporary_output, index=False)
@@ -1669,33 +1708,15 @@ def fit_syllables(
                 bodyparts=list(dict.fromkeys((*parts, *TAIL_PARTS))) if movie_include_tail else None,
             )
 
-    if posterior_average:
-        probability_path = (posterior_output if posterior_output is not None
-                            else project / f"{output.stem}_probabilities.parquet")
-        if reuse_posteriors:
-            logger.info("Reusing saved probabilities for consensus movies: %s", probability_path)
-        else:
-            _save_posterior_probabilities(
-                kpms, model, segments, config, sidecar[[session_key, timestamp_key]], stride, order,
-                probability_path, model_name=model_name, model_fps=model_fps, iteration=iteration,
-                apply_batch_size=apply_batch_size, parallel=apply_parallel, verbose=verbose,
-                ar_only=ar_only, confidences=confidences, burn_in=posterior_burn_in,
-                num_samples=posterior_samples, steps_per_sample=posterior_steps_per_sample,
-                run_directory=project, hard_labels_path=output,
-                labeled_mask=labeled_mask,
-            )
-        if consensus_movies:
-            _save_consensus_movies(
-                kpms, project, segments, sidecar[[session_key, timestamp_key]], probability_path,
-                config, model_fps, stride, order, model_name=model_name, iteration=iteration,
-                output_dir=consensus_movie_dir, grid=syllable_movie_grid,
-                bodyparts=list(dict.fromkeys((*parts, *TAIL_PARTS))) if movie_include_tail else None,
-                display_coordinates=display_coordinates, movie_coordinates=movie_coordinates, movie_results=movie_results,
-            )
-        if posterior_only:
-            return probability_path
-
-    return output
+    if consensus_movies:
+        _save_consensus_movies(
+            kpms, project, segments, sidecar[[session_key, timestamp_key]], probability_path,
+            config, model_fps, stride, order, model_name=model_name, iteration=iteration,
+            output_dir=consensus_movie_dir, grid=syllable_movie_grid,
+            bodyparts=list(dict.fromkeys((*parts, *TAIL_PARTS))) if movie_include_tail else None,
+            display_coordinates=display_coordinates, movie_coordinates=movie_coordinates, movie_results=movie_results,
+        )
+    return probability_path if posterior_only else output
 
 
 def scan_kappa(

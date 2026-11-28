@@ -48,6 +48,8 @@ class PosteriorTests(unittest.TestCase):
         frame = pd.read_parquet(self.output)
         pd.testing.assert_frame_equal(frame[self.frames.columns], self.frames)
         columns = [f"syllable_{i}_probability" for i in range(3)]
+        expected = pd.Series([None, 0, 0, 2, 1, None, 0], name="consensus_syllable", dtype="Int32")
+        pd.testing.assert_series_equal(frame["consensus_syllable"], expected)
         self.assertTrue(frame.loc[[0, 5], columns].isna().all().all())
         np.testing.assert_allclose(frame.loc[[1, 2], columns], [[.7, .1, .2]] * 2)
         np.testing.assert_allclose(frame.loc[[3, 4, 6], columns], [[.2, .3, .5], [.1, .8, .1], [.5, .2, .3]])
@@ -66,6 +68,7 @@ class PosteriorTests(unittest.TestCase):
         self.assertEqual((info["model_name"], info["syllable_order"], info["modeled_rows"]),
                          ("model-7", [2, 0, 1], 5))
         self.assertEqual(json.loads(read_schema(self.output).metadata[b"markolab_segment.posterior"]), info)
+        self.assertEqual(info["consensus_column"], expected.name)
         original = self.output.read_bytes()
         with self.assertRaises(FileExistsError):
             self.save()
@@ -96,7 +99,8 @@ class PosteriorTests(unittest.TestCase):
         self.assertEqual(ParquetFile(self.output).num_row_groups, 2)
         frame = pd.read_parquet(self.output)
         pd.testing.assert_frame_equal(frame[self.frames.columns], self.frames)
-        np.testing.assert_allclose(frame.iloc[-1, 2:].to_numpy(dtype=float), [.5, .2, .3])
+        np.testing.assert_allclose(frame.filter(like="_probability").iloc[-1], [.5, .2, .3])
+        self.assertEqual(frame["consensus_syllable"].iloc[-1], 0)
 
     def test_ar_only_uses_exact_marginals_with_matching_lag_padding(self):
         initialized = {"states": {"x": np.ones((1, 6, 2)), "z": np.zeros((1, 4), dtype=int)},
@@ -152,7 +156,7 @@ class PosteriorTests(unittest.TestCase):
         with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), \
                 patch.object(km, "_fit_models") as fit, patch.object(km, "_label_frames") as label, \
                 patch.object(km, "_save_syllable_movies") as movies:
-            result = km.fit_syllables(source, apply_checkpoint=self.project, posterior_only=True,
+            result = km.fit_syllables(source, apply_checkpoint=self.project, posterior_only=True, consensus_movies=False,
                                       posterior_burn_in=3, posterior_samples=4, posterior_steps_per_sample=2)
         self.assertEqual(result, self.project / "original_probabilities.parquet")
         self.assertEqual(hard_labels.read_bytes(), original_labels)
@@ -182,8 +186,12 @@ class PosteriorTests(unittest.TestCase):
                 "--posterior-samples=20", "--posterior-steps-per-sample=3", str(source)])
             self.assertEqual(result.exit_code, 0, result.output)
             self.assertTrue(fit.call_args.kwargs["posterior_average"])
+            self.assertIsNone(fit.call_args.kwargs["consensus_movies"])
             self.assertEqual((fit.call_args.kwargs["posterior_burn_in"], fit.call_args.kwargs["posterior_samples"],
                               fit.call_args.kwargs["posterior_steps_per_sample"]), (50, 20, 3))
+            result = CliRunner().invoke(cli, ["--posterior-average", "--no-consensus-movies", str(source)])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertFalse(fit.call_args.kwargs["consensus_movies"])
         with self.assertRaisesRegex(ValueError, "requires --apply-checkpoint"):
             km.fit_syllables(source, posterior_only=True)
         with self.assertRaisesRegex(ValueError, "separate from the hard-label output"):

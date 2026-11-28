@@ -200,11 +200,14 @@ def _sampler_options(command):
 @click.option("--apply-checkpoint", type=click.Path(exists=True, file_okay=False, path_type=Path),
               help="Label SOURCE from a completed run without refitting, reusing its saved preprocessing.")
 @click.option("--posterior-average", is_flag=True,
-              help="Save framewise syllable probabilities after labeling with the selected model.")
+              help="Add consensus_syllable to the label Parquet, save framewise probabilities, "
+                   "and render separate hard-label and consensus movie sets.")
 @click.option("--posterior-only", is_flag=True,
-              help="With --apply-checkpoint, save probabilities without fitting or rewriting hard labels/movies.")
+              help="With --apply-checkpoint, save probabilities, consensus calls and consensus movies "
+                   "for a completed fit. Existing hard labels and movies are preserved.")
 @click.option("--posterior-output", type=click.Path(dir_okay=False, path_type=Path),
-              help="Probability Parquet path. Defaults to <label filename>_probabilities.parquet in the run.")
+              help="Parquet path for probabilities and consensus_syllable. "
+                   "Defaults to <label stem>_probabilities.parquet in the run.")
 @click.option("--posterior-burn-in", type=click.IntRange(min=0), default=200,
               help="SLDS inference iterations before collecting posterior samples.")
 @click.option("--posterior-samples", type=click.IntRange(min=1), default=100,
@@ -213,10 +216,11 @@ def _sampler_options(command):
               help="SLDS inference iterations between posterior samples.")
 @click.option("--syllable-movies", is_flag=True,
               help="Save top-down and side-view grid movies for every observed syllable.")
-@click.option("--consensus-movies", is_flag=True,
-              help="Also render movies from posterior-maximum labels in a separate directory. "
-                   "Enables posterior averaging and the current movies for new fits. "
-                   "With --posterior-only, reuses saved probabilities and preserves existing movies.")
+@click.option("--consensus-movies/--no-consensus-movies", default=None,
+              help="Render top and side views of posterior consensus bouts. Enabled by default with "
+                   "--posterior-average or --posterior-only. Using --consensus-movies alone enables "
+                   "posterior averaging. With --posterior-only, cached probabilities can be reused. "
+                   "Older files yield consensus.parquet in the movie directory.")
 @click.option("--consensus-movie-dir", type=click.Path(file_okay=False, path_type=Path),
               help="Consensus movie directory. Defaults to the current movie directory plus _consensus.")
 @click.option("--movie-include-tail", is_flag=True,
