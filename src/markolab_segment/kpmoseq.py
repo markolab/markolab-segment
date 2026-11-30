@@ -1072,11 +1072,29 @@ def _consensus_syllables(probabilities):
                                   np.isnan(probabilities[:, 0]))
 
 
+def _valid_probabilities(values):
+    return (np.isfinite(values).all() and (values >= 0).all() and (values <= 1 + 1e-5).all()
+            and np.allclose(values.sum(axis=1), 1, atol=1e-4))
+
+
+def _restore_posterior_batch(saved, probabilities, batch, segments, labeled_mask):
+    """Reuse a batch only if every modeled source row has a complete ranked distribution."""
+    for key in batch:
+        rows = segments[key][1]
+        if labeled_mask is not None:
+            rows = rows[labeled_mask[rows]]
+        values = saved[rows]
+        if not _valid_probabilities(values):
+            return False
+        probabilities[rows] = values
+    return True
+
+
 def _save_posterior_probabilities(
     kpms, model, segments, config, frame_keys, stride, order, output, *, model_name,
     model_fps, iteration, apply_batch_size=APPLY_BATCH_SIZE, parallel=None, verbose=False,
     ar_only=False, confidences=None, burn_in=200, num_samples=100, steps_per_sample=10,
-    run_directory=None, hard_labels_path=None, labeled_mask=None,
+    run_directory=None, hard_labels_path=None, labeled_mask=None, saved_probabilities=None,
 ):
     """Write ranked probabilities and their most likely syllable on the source frame grid."""
     output = Path(output)
@@ -1116,8 +1134,8 @@ def _save_posterior_probabilities(
     sample = pd.concat([frame_keys.iloc[:1], pd.DataFrame(columns=columns, dtype=np.float32)], axis=1)
     sample[CONSENSUS_KEY] = pd.Series(dtype="Int32")
     schema = pa.Schema.from_pandas(sample, preserve_index=False)
-    schema = schema.with_metadata({**(schema.metadata or {}),
-                                  b"markolab_segment.posterior": json.dumps(info).encode()})
+    if saved_probabilities is not None:
+        info.update(resumed_from=str(saved_probabilities.filename), recovered_segments=0)
     keys = sorted(segments, key=lambda key: len(segments[key][0]))
     with TemporaryDirectory(prefix=".kpms-posterior-", dir=output.parent) as staging:
         staging = Path(staging)
@@ -1128,6 +1146,11 @@ def _save_posterior_probabilities(
             probabilities[:] = np.nan
             for start in range(0, len(keys), apply_batch_size):
                 batch = keys[start:start + apply_batch_size]
+                if saved_probabilities is not None and _restore_posterior_batch(
+                        saved_probabilities, probabilities, batch, segments, labeled_mask):
+                    info["recovered_segments"] += len(batch)
+                    logger.info("Recovered posterior segments %d–%d of %d", start + 1, start + len(batch), len(keys))
+                    continue
                 coordinates = {key: segments[key][0] for key in batch}
                 scores = {key: confidences[key] for key in batch} if confidences else None
                 data, metadata = kpms.format_data(coordinates, confidences=scores, **config)
@@ -1142,9 +1165,7 @@ def _save_posterior_probabilities(
                 for key in batch:
                     pose, rows, indices = segments[key]
                     values = np.asarray(marginals[key], dtype=np.float32)
-                    if (values.shape != (len(pose), num_states) or not np.isfinite(values).all()
-                            or (values < 0).any() or (values > 1 + 1e-5).any()
-                            or not np.allclose(values.sum(axis=1), 1, atol=1e-4)):
+                    if values.shape != (len(pose), num_states) or not _valid_probabilities(values):
                         raise ValueError(f"Invalid posterior probabilities for {key}; expected finite rows summing to one.")
                     values = values[:, order]
                     values = (np.repeat(values, stride, axis=0)[:len(rows)]
@@ -1153,10 +1174,13 @@ def _save_posterior_probabilities(
                         keep = labeled_mask[rows]
                         rows, values = rows[keep], values[keep]
                     probabilities[rows] = values
+            schema = schema.with_metadata({**(schema.metadata or {}),
+                                           b"markolab_segment.posterior": json.dumps(info).encode()})
             with ParquetWriter(staging / output.name, schema) as writer:
                 for start in range(0, len(frame_keys), 100_000):
                     stop = min(start + 100_000, len(frame_keys))
-                    values = probabilities[start:stop]
+                    # Detach the export chunk so pandas/Arrow cannot keep the scratch file mapped during cleanup.
+                    values = np.array(probabilities[start:stop], copy=True)
                     chunk = pd.concat([
                         frame_keys.iloc[start:stop].reset_index(drop=True),
                         pd.DataFrame(values, columns=columns),
@@ -1232,9 +1256,7 @@ def _save_consensus_movies(
             raise ValueError("Saved posterior frame keys differ from SOURCE/preprocessing.")
         values = frame[columns].to_numpy(dtype=np.float32)
         valid = ~np.isnan(values).all(axis=1)
-        if (not np.isfinite(values[valid]).all() or (values[valid] < 0).any()
-                or (values[valid] > 1 + 1e-5).any()
-                or not np.allclose(values[valid].sum(axis=1), 1, atol=1e-4)):
+        if not _valid_probabilities(values[valid]):
             raise ValueError("Saved posterior probabilities contain invalid rows.")
         rows = offset + np.flatnonzero(valid)
         labels[offset:stop] = _consensus_syllables(values).to_numpy(dtype=np.int32, na_value=-1)
@@ -1444,7 +1466,7 @@ def fit_syllables(
     nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False,
     error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT,
     added_noise_level=ADDED_NOISE_LEVEL, num_models=1, seed=0, save_every=100,
-    posterior_average=False, posterior_only=False, posterior_output=None,
+    posterior_average=False, posterior_only=False, posterior_output=None, resume_posterior_from=None,
     posterior_burn_in=200, posterior_samples=100, posterior_steps_per_sample=10,
     consensus_movies=None, consensus_movie_dir=None,
     **recording_options,
@@ -1453,11 +1475,20 @@ def fit_syllables(
     source = Path(source)
     default_output = output is None
     reuse_posteriors = False
+    saved_probabilities = None
     output = Path(output) if output is not None else None
     if output is None and apply_checkpoint is not None:
         output = Path(apply_checkpoint) / "syllables.parquet"
     if posterior_only and apply_checkpoint is None:
         raise ValueError("--posterior-only requires --apply-checkpoint.")
+    if resume_posterior_from is not None:
+        if apply_checkpoint is None:
+            raise ValueError("--resume-posterior-from requires --apply-checkpoint.")
+        resume_posterior_from = Path(resume_posterior_from).resolve(strict=True)
+        if (resume_posterior_from.parent.parent != Path(apply_checkpoint).resolve()
+                or not resume_posterior_from.match(".kpms-posterior-*/probabilities.dat")):
+            raise ValueError("Select .kpms-posterior-*/probabilities.dat from this checkpoint's run directory.")
+        posterior_average = True
     if consensus_movies is None:
         consensus_movies = posterior_average or posterior_only
     if posterior_only and (syllable_movies or (movie_include_tail and not consensus_movies)):
@@ -1627,6 +1658,16 @@ def fit_syllables(
     else:
         del training
         probability_path = posterior_output or project / f"{output.stem}_probabilities.parquet"
+        if resume_posterior_from is not None:
+            order = metrics.get("syllable_order")
+            if not order:
+                raise ValueError("Recovering raw probabilities requires the fit's saved syllable order.")
+            if probability_path.exists() or probability_path.with_suffix(".json").exists():
+                raise FileExistsError(f"Posterior output already exists at {probability_path} or its JSON sidecar.")
+            shape = (len(sidecar), len(order))
+            if resume_posterior_from.stat().st_size != shape[0] * shape[1] * np.dtype(np.float32).itemsize:
+                raise ValueError("Scratch file size differs from the checkpoint's frame and state counts.")
+            saved_probabilities = np.memmap(resume_posterior_from, mode="r", dtype=np.float32, shape=shape)
         reuse_posteriors = posterior_only and consensus_movies and probability_path.exists()
         if reuse_posteriors:
             model, iteration = None, metrics["final_iteration"]
@@ -1688,6 +1729,7 @@ def fit_syllables(
                 ar_only=ar_only, confidences=confidences, burn_in=posterior_burn_in,
                 num_samples=posterior_samples, steps_per_sample=posterior_steps_per_sample,
                 run_directory=project, hard_labels_path=output, labeled_mask=labeled_mask,
+                saved_probabilities=saved_probabilities,
             )
         if not posterior_only:
             sidecar[CONSENSUS_KEY] = pd.read_parquet(probability_path, columns=[CONSENSUS_KEY])[CONSENSUS_KEY]

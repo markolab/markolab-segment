@@ -208,6 +208,9 @@ def _sampler_options(command):
 @click.option("--posterior-output", type=click.Path(dir_okay=False, path_type=Path),
               help="Parquet path for probabilities and consensus_syllable. "
                    "Defaults to <label stem>_probabilities.parquet in the run.")
+@click.option("--resume-posterior-from", type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="With --apply-checkpoint, recover completed batches from this run's "
+                   ".kpms-posterior-*/probabilities.dat. Use the original source, batch size and sampler settings.")
 @click.option("--posterior-burn-in", type=click.IntRange(min=0), default=200,
               help="SLDS inference iterations before collecting posterior samples.")
 @click.option("--posterior-samples", type=click.IntRange(min=1), default=100,

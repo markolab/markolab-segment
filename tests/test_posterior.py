@@ -1,12 +1,14 @@
 """Posterior probabilities preserve frame alignment, model IDs, and existing hard labels."""
 
 import json
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 import warnings
+import weakref
 
 from click.testing import CliRunner
 import numpy as np
@@ -102,6 +104,29 @@ class PosteriorTests(unittest.TestCase):
         np.testing.assert_allclose(frame.filter(like="_probability").iloc[-1], [.5, .2, .3])
         self.assertEqual(frame["consensus_syllable"].iloc[-1], 0)
 
+    def test_scratch_mapping_is_released_before_staging_cleanup(self):
+        memmap = np.memmap
+        mapping_ref = None
+
+        def track_mapping(*args, **kwargs):
+            nonlocal mapping_ref
+            array = memmap(*args, **kwargs)
+            mapping_ref = weakref.ref(array._mmap)
+            return array
+
+        @contextmanager
+        def check_before_cleanup(**kwargs):
+            with TemporaryDirectory(**kwargs) as staging:
+                try:
+                    yield staging
+                finally:
+                    mapping = mapping_ref()
+                    self.assertTrue(mapping is None or mapping.closed, "scratch file is still mapped")
+
+        with patch.object(np, "memmap", side_effect=track_mapping), \
+                patch.object(km, "TemporaryDirectory", check_before_cleanup):
+            self.save()
+
     def test_ar_only_uses_exact_marginals_with_matching_lag_padding(self):
         initialized = {"states": {"x": np.ones((1, 6, 2)), "z": np.zeros((1, 4), dtype=int)},
                        "params": self.model["params"]}
@@ -124,6 +149,53 @@ class PosteriorTests(unittest.TestCase):
         self.assertIs(self.kpms.init_model.call_args.kwargs["params"], self.model["params"])
         np.testing.assert_allclose(result["a"][:3], [[.1, .2, .7]] * 3)
         np.testing.assert_allclose(result["a"][3:], marginals.return_value[0, 1:])
+
+    def test_checkpoint_recovers_104_segments_and_restarts_unfinished_batch(self):
+        source = self.project / "input.parquet"
+        metrics = {"source": str(source), "model_fps": 5., "model_name": "model-7",
+                   "final_iteration": 550, "syllable_order": [2, 0, 1]}
+        (self.project / "fit_metrics.json").write_text(json.dumps(metrics))
+        self.kpms.load_config.return_value = {"bodyparts": [*km.ANTERIOR, *km.POSTERIOR]}
+        self.kpms.load_checkpoint.return_value = self.model, {}, {}, 550
+        frames = pd.DataFrame({"recording": ["a"] * 212, "seconds": np.arange(212) / 5})
+        frames.to_parquet(source, index=False)
+        segments = {str(i): (np.ones((2, 4, 3)), np.arange(2 * i, 2 * i + 2), None) for i in range(106)}
+        scratch = self.project / ".kpms-posterior-test" / "probabilities.dat"
+        scratch.parent.mkdir()
+        saved = np.tile(np.array([.6, .1, .3], dtype=np.float32), (212, 1))
+        saved[208:210] = [.1, .2, .7]  # A valid segment in the unfinished final batch.
+        saved[210:] = np.nan
+        self.values = {key: np.tile([.2, .7, .1], (2, 1)) for key in ("104", "105")}
+        prepared = frames.copy(), segments, {}, [], None, None, {}
+        args = ["--apply-checkpoint", str(self.project), "--resume-posterior-from", str(scratch),
+                "--apply-batch-size", "8", "--session-key", "recording", "--timestamp-key", "seconds",
+                "--fps", "5", "--stride", "1", "--syllable-movies", str(source)]
+        hard = pd.array([0] * len(frames), dtype="Int32")
+        hard[0] = pd.NA
+        saved[0] = np.nan
+        with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), \
+                patch.object(km, "_prepare_recordings", return_value=prepared), \
+                patch.object(km, "_label_frames", return_value=(hard, [212], {}, {})) as label, \
+                patch.object(km, "_save_syllable_quality"), patch.object(km, "_save_syllable_movies") as movies:
+            saved[:-1].tofile(scratch)
+            result = CliRunner().invoke(cli, args)
+            self.assertIn("Scratch file size differs", result.output)
+            label.assert_not_called()
+            saved.tofile(scratch)
+            result = CliRunner().invoke(cli, args)
+        self.assertEqual(result.exit_code, 0, (result.output, result.exception))
+        self.assertEqual(movies.call_count, 2)
+        self.kpms.estimate_syllable_marginals.assert_called_once()
+        self.assertEqual(list(self.kpms.format_data.call_args.args[0]), ["104", "105"])
+        self.assertEqual(scratch.read_bytes(), saved.tobytes())
+        info = json.loads((self.project / "syllables_probabilities.json").read_text())
+        self.assertEqual(info["recovered_segments"], 104)
+        output = pd.read_parquet(self.project / "syllables_probabilities.parquet")
+        np.testing.assert_allclose(output.filter(like="_probability").iloc[:208], saved[:208], equal_nan=True)
+        np.testing.assert_allclose(output.filter(like="_probability").iloc[208:], [[.1, .2, .7]] * 4)
+        labels = pd.read_parquet(self.project / "syllables.parquet")
+        pd.testing.assert_series_equal(labels.consensus_syllable, output.consensus_syllable)
+        self.assertIn("syllable", labels)
 
     def test_existing_fit_preserves_labels_metrics_and_movies_and_loads_winner(self):
         source = self.project / "input.parquet"
