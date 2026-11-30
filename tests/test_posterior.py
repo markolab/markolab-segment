@@ -156,7 +156,7 @@ class PosteriorTests(unittest.TestCase):
                    "final_iteration": 550, "syllable_order": [2, 0, 1]}
         (self.project / "fit_metrics.json").write_text(json.dumps(metrics))
         self.kpms.load_config.return_value = {"bodyparts": [*km.ANTERIOR, *km.POSTERIOR]}
-        self.kpms.load_checkpoint.return_value = self.model, {}, {}, 550
+        self.kpms.load_checkpoint.return_value = self.model, {}, {}, np.int64(550)
         frames = pd.DataFrame({"recording": ["a"] * 212, "seconds": np.arange(212) / 5})
         frames.to_parquet(source, index=False)
         segments = {str(i): (np.ones((2, 4, 3)), np.arange(2 * i, 2 * i + 2), None) for i in range(106)}
@@ -189,6 +189,7 @@ class PosteriorTests(unittest.TestCase):
         self.assertEqual(list(self.kpms.format_data.call_args.args[0]), ["104", "105"])
         self.assertEqual(scratch.read_bytes(), saved.tobytes())
         info = json.loads((self.project / "syllables_probabilities.json").read_text())
+        self.assertEqual(info["final_iteration"], 550)
         self.assertEqual(info["recovered_segments"], 104)
         output = pd.read_parquet(self.project / "syllables_probabilities.parquet")
         np.testing.assert_allclose(output.filter(like="_probability").iloc[:208], saved[:208], equal_nan=True)

@@ -1112,7 +1112,7 @@ def _save_posterior_probabilities(
     if set(frame_keys.columns).intersection([CONSENSUS_KEY, *columns]):
         raise ValueError("Frame key names must be distinct from the posterior output columns.")
     info = {
-        "model_name": model_name, "final_iteration": iteration, "model_fps": model_fps,
+        "model_name": model_name, "final_iteration": int(iteration), "model_fps": model_fps,
         "run_directory": str(Path(run_directory).resolve()) if run_directory is not None else None,
         "hard_labels_path": str(Path(hard_labels_path).resolve()) if hard_labels_path is not None else None,
         "method": "exact_arhmm_marginals" if ar_only else "slds_posterior_averaging",
@@ -1136,6 +1136,8 @@ def _save_posterior_probabilities(
     schema = pa.Schema.from_pandas(sample, preserve_index=False)
     if saved_probabilities is not None:
         info.update(resumed_from=str(saved_probabilities.filename), recovered_segments=0)
+    # Validate export metadata before spending time on posterior sampling.
+    metadata_json = json.dumps(info, indent=2)
     keys = sorted(segments, key=lambda key: len(segments[key][0]))
     with TemporaryDirectory(prefix=".kpms-posterior-", dir=output.parent) as staging:
         staging = Path(staging)
@@ -1174,8 +1176,10 @@ def _save_posterior_probabilities(
                         keep = labeled_mask[rows]
                         rows, values = rows[keep], values[keep]
                     probabilities[rows] = values
+            if saved_probabilities is not None:
+                metadata_json = json.dumps(info, indent=2)  # Include the final recovered segment count.
             schema = schema.with_metadata({**(schema.metadata or {}),
-                                           b"markolab_segment.posterior": json.dumps(info).encode()})
+                                           b"markolab_segment.posterior": metadata_json.encode()})
             with ParquetWriter(staging / output.name, schema) as writer:
                 for start in range(0, len(frame_keys), 100_000):
                     stop = min(start + 100_000, len(frame_keys))
@@ -1187,7 +1191,7 @@ def _save_posterior_probabilities(
                     ], axis=1)
                     chunk[CONSENSUS_KEY] = _consensus_syllables(values)
                     writer.write_table(pa.Table.from_pandas(chunk, schema=schema, preserve_index=False))
-            (staging / info_path.name).write_text(json.dumps(info, indent=2) + "\n")
+            (staging / info_path.name).write_text(metadata_json + "\n")
             output.hardlink_to(staging / output.name)
             info_path.hardlink_to(staging / info_path.name)
         finally:
