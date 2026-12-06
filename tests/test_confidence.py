@@ -251,9 +251,9 @@ class ConfidenceTests(unittest.TestCase):
         self.assertEqual(movie_coords[key].shape[1], len(parts) + 3)
         self.assertTrue(np.isnan(movie_coords[key][:, len(parts):]).all())
 
-    def test_all_commands_collect_confidence_and_regression_options(self):
+    def test_all_commands_collect_recording_options(self):
         self.frames.to_parquet(self.source)
-        options = ["--confidence-threshold=.6", "--confidence-template=score_{part}",
+        options = ["--stride=3", "--train-seconds=45", "--confidence-threshold=.6", "--confidence-template=score_{part}",
                    "--error-slope=-1", "--error-intercept=.5", "--added-noise-level=.2", str(self.source)]
         for command, function in ((cli, "fit_syllables"), (scan_cli, "scan_kappa"),
                                   (pca_cli, "check_pca")):
@@ -263,6 +263,8 @@ class ConfidenceTests(unittest.TestCase):
                 run.__name__ = function
                 result = CliRunner().invoke(command, options)
                 self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(run.call_args.kwargs["stride"], 3)
+                self.assertEqual(run.call_args.kwargs["train_seconds"], 45)
                 self.assertEqual(run.call_args.kwargs["confidence_threshold"], .6)
                 self.assertEqual(run.call_args.kwargs["confidence_template"], "score_{part}")
                 self.assertEqual(run.call_args.kwargs["error_slope"], -1.)
@@ -271,6 +273,7 @@ class ConfidenceTests(unittest.TestCase):
                 result = CliRunner().invoke(command, [str(self.source)])
                 self.assertEqual(result.exit_code, 0, result.output)
                 self.assertEqual(run.call_args.kwargs["added_noise_level"], .1)
+                self.assertEqual(run.call_args.kwargs["stride"], 1)
 
 
 if __name__ == "__main__":

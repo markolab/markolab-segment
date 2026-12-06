@@ -68,6 +68,7 @@ DEFAULT_SKELETON = (
     ("tail_base", "tail_middle"),
     ("tail_middle", "tail_tip"),
 )
+DEFAULT_STRIDE = 1
 MIN_SEGMENT_FRAMES = 10
 NAN_WARNING_THRESHOLD = 0.10
 GAP_FACTOR = 2.5
@@ -211,7 +212,7 @@ def _vehicle_size_factors(frames, recordings, subjects, treatments, vehicle_labe
 def _prepare_recordings(
     source, *, bodyparts=BODY_PARTS, include_tail=False, session_key=SESSION_KEY,
     timestamp_key=TIMESTAMP_KEY, start_time_key=START_TIME_KEY,
-    coordinate_template=COORDINATE_TEMPLATE, since=None, fps=100, stride=3,
+    coordinate_template=COORDINATE_TEMPLATE, since=None, fps=100, stride=DEFAULT_STRIDE,
     train_seconds=None, gap_factor=GAP_FACTOR, min_segment_frames=MIN_SEGMENT_FRAMES,
     interpolate_gap_frames=0, skip_start_seconds=None,
     size_normalize=False, subject_key=SUBJECT_KEY, treatment_key=TREATMENT_KEY,
@@ -576,8 +577,8 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
 
 
 def check_pca(
-    source, *, fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR,
-    latent_dim=6, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS, skeleton_edges=(),
+    source, *, fps=100, stride=DEFAULT_STRIDE, anterior=ANTERIOR, posterior=POSTERIOR,
+    latent_dim=6, runs_dir=None, train_seconds=0, skeleton_edges=(),
     nan_warning_threshold=NAN_WARNING_THRESHOLD,
     error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT,
     added_noise_level=ADDED_NOISE_LEVEL,
@@ -1478,7 +1479,7 @@ def _align_movie_bout(pose, model_center, torso, onset, heading, *, anterior=(),
 
 def fit_syllables(
     source, *, output=None, syllable_key=SYLLABLE_KEY, session_key=SESSION_KEY,
-    timestamp_key=TIMESTAMP_KEY, fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR,
+    timestamp_key=TIMESTAMP_KEY, fps=100, stride=DEFAULT_STRIDE, anterior=ANTERIOR, posterior=POSTERIOR,
     latent_dim=6, kappa=None, ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=50,
     fit_iters=500, apply_iters=100, serial=False, verbose=False, runs_dir=None, skeleton_edges=(),
     apply_batch_size=APPLY_BATCH_SIZE, apply_checkpoint=None, apply_serial=None,
@@ -1788,7 +1789,7 @@ def fit_syllables(
 
 def scan_kappa(
     source, *, output=None, kappas=SCAN_KAPPAS, target_duration=TARGET_DURATION,
-    fps=100, stride=3, anterior=ANTERIOR, posterior=POSTERIOR, latent_dim=6,
+    fps=100, stride=DEFAULT_STRIDE, anterior=ANTERIOR, posterior=POSTERIOR, latent_dim=6,
     ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=SCAN_AR_ITERS, fit_iters=SCAN_FIT_ITERS,
     serial=False, verbose=False, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS, skeleton_edges=(),
     nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False,

@@ -18,6 +18,7 @@ from .kpmoseq import (
     CONFIDENCE_TEMPLATE,
     CONFIDENCE_THRESHOLD,
     COORDINATE_TEMPLATE,
+    DEFAULT_STRIDE,
     ERROR_INTERCEPT,
     ERROR_SLOPE,
     GAP_FACTOR,
@@ -182,7 +183,7 @@ def _recording_options(command):
         click.option("--added-noise-level", type=click.FloatRange(min=0), default=ADDED_NOISE_LEVEL,
                      help="Uniform coordinate-noise half-width in coordinate units (mm here). "
                           "Use 0 to disable. Checkpoint labeling reuses the saved value."),
-        click.option("--stride", type=click.IntRange(min=1), default=3,
+        click.option("--stride", type=click.IntRange(min=1), default=DEFAULT_STRIDE,
                      help="Use every Nth frame for the model."),
         click.option("--gap-factor", type=click.FloatRange(min=1), default=GAP_FACTOR,
                      help="Split gaps longer than this many source frame intervals. "
@@ -306,8 +307,8 @@ def scan_cli(sources, verbose, single_precision, **options):
 
 @click.command(context_settings={"show_default": True})
 @_recording_options
-@click.option("--train-seconds", type=click.FloatRange(min=0), default=SCAN_TRAIN_SECONDS,
-              help="Training clip length per recording half. Use 0 for all usable frames.")
+@click.option("--train-seconds", type=click.FloatRange(min=0), default=0,
+              help="Clip length per recording half for PCA. The default of 0 uses all usable frames at the chosen stride.")
 def pca_cli(sources, verbose, single_precision, **options):
     """Inspect shared pose PCA and cumulative variance across the input Parquet files."""
     _run(check_pca, sources, verbose, single_precision, options)
