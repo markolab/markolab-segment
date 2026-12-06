@@ -18,6 +18,8 @@ from .kpmoseq import (
     CONFIDENCE_TEMPLATE,
     CONFIDENCE_THRESHOLD,
     COORDINATE_TEMPLATE,
+    DEFAULT_INTERPOLATE_GAP_FRAMES,
+    DEFAULT_SKIP_START_SECONDS,
     DEFAULT_STRIDE,
     ERROR_INTERCEPT,
     ERROR_SLOPE,
@@ -152,9 +154,9 @@ def _data_options(command):
                      help="Leave this mouse out of a size-normalized fit and unlabeled. Repeat as needed."),
         click.option("--fps", type=click.FloatRange(min=0, min_open=True), default=100.0,
                      help="Source sampling rate."),
-        click.option("--skip-start-seconds", type=click.FloatRange(min=0),
-                     help="Skip this much time from the start of each recording before gap handling. "
-                          "Off by default, or inherited from the checkpoint when applying a completed fit."),
+        click.option("--skip-start-seconds", type=click.FloatRange(min=0), default=DEFAULT_SKIP_START_SECONDS,
+                     help="Skip this many seconds at the start of each recording before gap handling. "
+                          "Use 0 to keep the start. Checkpoint labeling reuses the saved setting."),
         click.option("--include-tail", is_flag=True, help="Include the three tail landmarks."),
         click.option("--verbose/--no-verbose", default=True,
                      help="Include CLI debug messages in addition to run progress."),
@@ -186,12 +188,11 @@ def _recording_options(command):
         click.option("--stride", type=click.IntRange(min=1), default=DEFAULT_STRIDE,
                      help="Use every Nth frame for the model."),
         click.option("--gap-factor", type=click.FloatRange(min=1), default=GAP_FACTOR,
-                     help="Split gaps longer than this many source frame intervals. "
-                          "Shorter gaps retain missing time steps with zero confidence."),
+                     help="When --interpolate-gap-frames is 0, split gaps longer than this many source frame intervals."),
         click.option("--interpolate-gap-frames", type=click.IntRange(min=0),
-                     help="Interpolate up to this many missing source frames and split longer gaps. "
-                          "A positive value overrides --gap-factor. Off by default, or inherited "
-                          "from the checkpoint when applying a completed fit."),
+                     default=DEFAULT_INTERPOLATE_GAP_FRAMES,
+                     help="Bridge up to this many missing source frames and split longer gaps. "
+                          "Use 0 to apply --gap-factor. Checkpoint labeling reuses the saved setting."),
         click.option("--min-segment-frames", type=click.IntRange(min=5), default=MIN_SEGMENT_FRAMES,
                      help="Minimum sampled frames per segment or training clip."),
         click.option("--latent-dim", type=click.IntRange(min=1), default=6,
@@ -281,6 +282,11 @@ def _sampler_options(command):
               help="Grid dimensions for --syllable-movies. Each tile is one example bout.")
 def cli(sources, verbose, single_precision, **options):
     """Fit a shared Keypoint-MoSeq model across the input Parquet files and write frame-level syllables."""
+    if options["apply_checkpoint"]:
+        context = click.get_current_context()
+        for option in ("interpolate_gap_frames", "skip_start_seconds"):
+            if context.get_parameter_source(option) == click.core.ParameterSource.DEFAULT:
+                options.pop(option)  # Recover the original setting from the checkpoint.
     _run(fit_syllables, sources, verbose, single_precision, options)
 
 

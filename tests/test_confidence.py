@@ -36,11 +36,11 @@ class ConfidenceTests(unittest.TestCase):
                     rows.append(row)
         self.frames = pd.DataFrame(rows)
 
-    def prepare(self, **options):
+    def prepare(self, *, skip_start_seconds=0, **options):
         self.frames.to_parquet(self.source, index=False)
         return km._prepare_recordings(
             self.source, bodyparts=self.parts, fps=10, stride=1, min_segment_frames=4,
-            **options,
+            skip_start_seconds=skip_start_seconds, **options,
         )
 
     def test_mask_precedes_vehicle_size_calibration(self):
@@ -75,7 +75,7 @@ class ConfidenceTests(unittest.TestCase):
             self.prepare(confidence_threshold=np.nan)
 
     def test_split_parquets_share_normalization_and_preserve_frame_order(self):
-        keys, segments, _, _, normalization, scores, _ = self.prepare(size_normalize=True)
+        keys, segments, _, _, normalization, scores, _ = self.prepare(size_normalize=True, skip_start_seconds=1)
         inputs = [self.source.with_name("vehicle-first.parquet"), self.source.with_name("rest.parquet")]
         # Split inside a recording. The second file also has an unrelated column.
         self.frames.iloc[:20].to_parquet(inputs[0])
@@ -86,6 +86,7 @@ class ConfidenceTests(unittest.TestCase):
         self.assertEqual(joint_normalization, normalization)
         self.assertEqual(joint_segments.keys(), segments.keys())
         for key, (pose, rows, _) in segments.items():
+            self.assertEqual(keys.timestamp.iloc[rows[0]], 1.)
             np.testing.assert_allclose(joint_segments[key][0], pose, equal_nan=True)
             np.testing.assert_array_equal(joint_segments[key][1], rows)
             np.testing.assert_array_equal(joint_scores[key], scores[key])
@@ -118,15 +119,19 @@ class ConfidenceTests(unittest.TestCase):
                             for pose in training.values()))
 
     def test_tolerated_timestamp_gaps_preserve_the_model_clock(self):
-        selected = (self.frames.session_uuid == "a-doi") & (self.frames.timestamp >= .3)
-        self.frames.loc[selected, "timestamp"] += .1
+        recording = self.frames.session_uuid == "a-doi"
+        self.frames.loc[recording & (self.frames.timestamp >= 1.2), "timestamp"] += .6
+        self.frames.loc[recording & (self.frames.timestamp >= .6), "timestamp"] += .5
         _, segments, _, _, _, scores, _ = self.prepare()
         key = "recording_1_segment_0"
         pose, rows, indices = segments[key]
-        self.assertEqual((len(pose), len(rows)), (25, 24))
-        self.assertTrue(np.isnan(pose[3]).all())
-        self.assertTrue((scores[key][3] == 0).all())
-        np.testing.assert_array_equal(indices[:5], [0, 1, 2, 4, 5])
+        self.assertEqual((len(pose), len(rows)), (17, 12))
+        self.assertTrue(np.isnan(pose[6:11]).all())
+        self.assertTrue((scores[key][6:11] == 0).all())
+        self.assertEqual(indices[6], 11)
+        self.assertEqual(len(segments["recording_1_segment_1"][0]), 12)
+        _, segments, *_ = self.prepare(interpolate_gap_frames=0)
+        self.assertEqual(len(segments[key][0]), 6)
 
     def test_partial_xyz_observation_is_masked_as_one_keypoint(self):
         self.frames.loc[24, "left_shoulder_x_mm"] = np.nan
@@ -272,8 +277,10 @@ class ConfidenceTests(unittest.TestCase):
                 self.assertEqual(run.call_args.kwargs["added_noise_level"], .2)
                 result = CliRunner().invoke(command, [str(self.source)])
                 self.assertEqual(result.exit_code, 0, result.output)
-                self.assertEqual(run.call_args.kwargs["added_noise_level"], .1)
+                self.assertEqual(run.call_args.kwargs["added_noise_level"], .001)
                 self.assertEqual(run.call_args.kwargs["stride"], 1)
+                self.assertEqual(run.call_args.kwargs["interpolate_gap_frames"], 5)
+                self.assertEqual(run.call_args.kwargs["skip_start_seconds"], 1)
 
 
 if __name__ == "__main__":

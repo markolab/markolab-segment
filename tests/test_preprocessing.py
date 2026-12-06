@@ -66,6 +66,8 @@ class PreprocessingTests(unittest.TestCase):
                         self.assertEqual(run.parent, root or other.parent)
                         recipe = json.loads((run / "preprocessing.json").read_text())
                         self.assertEqual(recipe["sources"], [str(Path(path).resolve()) for path in inputs])
+                        self.assertEqual(recipe["interpolate_gap_frames"], 5)
+                        self.assertEqual(recipe["skip_start_seconds"], 1)
         self.assertTrue(labels.parent.is_dir())
 
     def test_checkpoint_requires_original_input_list_in_order(self):
@@ -114,6 +116,22 @@ class PreprocessingTests(unittest.TestCase):
             options = self.prepare_checkpoint()
         self.assertIn("Legacy checkpoint", log.output[0])
         self.assertEqual(options["since"], datetime(2026, 9, 10))
+        self.assertEqual(options["interpolate_gap_frames"], 0)
+        self.assertEqual(options["skip_start_seconds"], 0)
+
+    def test_cli_legacy_timing_from_fit_metrics_or_explicit_options(self):
+        self.metrics["interpolate_gap_frames"] = 2
+        self.metrics["skip_start_seconds"] = .5
+        (self.project / "fit_metrics.json").write_text(json.dumps(self.metrics))
+        args = [str(self.source), "--apply-checkpoint", str(self.project), "--fps=90", "--stride=3"]
+        with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
+            km, "_prepare_recordings", side_effect=StopAfterPreparation,
+        ) as prepare:
+            for extra, gap, skip in (([], 2, .5), (["--interpolate-gap-frames=0", "--skip-start-seconds=0"], 0, 0)):
+                with self.subTest(extra=extra), self.assertRaises(StopAfterPreparation):
+                    CliRunner().invoke(cli, [*args, *extra], catch_exceptions=False)
+                self.assertEqual(prepare.call_args.kwargs["interpolate_gap_frames"], gap)
+                self.assertEqual(prepare.call_args.kwargs["skip_start_seconds"], skip)
 
     def test_training_bouts_do_not_merge_across_sequence_boundaries(self):
         def durations(states):

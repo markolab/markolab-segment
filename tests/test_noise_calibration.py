@@ -99,6 +99,7 @@ class NoiseCalibrationTests(unittest.TestCase):
             self.assertEqual(result.exit_code, 0, (result.output, result.exception))
             output = Path(result.stdout.strip())
             estimates = json.loads((output / "noise_calibration.json").read_text())
+            self.assertEqual(estimates["skip_start_seconds"], 1)
             self.assertAlmostEqual(estimates["slope"], -1., delta=.15)
             self.assertAlmostEqual(estimates["intercept"], .25, delta=.04)
             self.assertTrue((output / "jitter_by_confidence.csv").exists())

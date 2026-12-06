@@ -40,7 +40,7 @@ CONFIDENCE_THRESHOLD = 0.5
 RECONSTRUCTION_CONFIDENCE_FACTOR = 0.8
 ERROR_SLOPE = -0.5
 ERROR_INTERCEPT = 0.25
-ADDED_NOISE_LEVEL = 0.1
+ADDED_NOISE_LEVEL = 0.001
 ANTERIOR = ("left_shoulder", "right_shoulder")
 POSTERIOR = ("left_hip", "right_hip")
 TORSO_PARTS = (
@@ -69,6 +69,8 @@ DEFAULT_SKELETON = (
     ("tail_middle", "tail_tip"),
 )
 DEFAULT_STRIDE = 1
+DEFAULT_INTERPOLATE_GAP_FRAMES = 5
+DEFAULT_SKIP_START_SECONDS = 1
 MIN_SEGMENT_FRAMES = 10
 NAN_WARNING_THRESHOLD = 0.10
 GAP_FACTOR = 2.5
@@ -123,7 +125,8 @@ def _save_preprocessing(project, normalization, *, fps, stride, sources=(), sess
     recipe = {
         "coordinate_template": COORDINATE_TEMPLATE, "start_time_key": START_TIME_KEY,
         "gap_factor": GAP_FACTOR, "min_segment_frames": MIN_SEGMENT_FRAMES,
-        "since": None, "skip_start_seconds": 0, "interpolate_gap_frames": 0,
+        "since": None, "skip_start_seconds": DEFAULT_SKIP_START_SECONDS,
+        "interpolate_gap_frames": DEFAULT_INTERPOLATE_GAP_FRAMES,
         "size_normalize": normalization is not None,
         **options, "fps": fps, "stride": stride,
         "session_key": session_key, "timestamp_key": timestamp_key,
@@ -214,7 +217,7 @@ def _prepare_recordings(
     timestamp_key=TIMESTAMP_KEY, start_time_key=START_TIME_KEY,
     coordinate_template=COORDINATE_TEMPLATE, since=None, fps=100, stride=DEFAULT_STRIDE,
     train_seconds=None, gap_factor=GAP_FACTOR, min_segment_frames=MIN_SEGMENT_FRAMES,
-    interpolate_gap_frames=0, skip_start_seconds=None,
+    interpolate_gap_frames=DEFAULT_INTERPOLATE_GAP_FRAMES, skip_start_seconds=DEFAULT_SKIP_START_SECONDS,
     size_normalize=False, subject_key=SUBJECT_KEY, treatment_key=TREATMENT_KEY,
     vehicle_label=VEHICLE_LABEL, size_factors=None, exclude_subjects=(),
     confidence_template=CONFIDENCE_TEMPLATE, confidence_threshold=CONFIDENCE_THRESHOLD,
@@ -781,7 +784,7 @@ def calibrate_noise(
                      since=pd.Timestamp(since).isoformat() if since is not None else None,
                      coordinate_template=recording_options.get("coordinate_template", COORDINATE_TEMPLATE),
                      confidence_template=recording_options.get("confidence_template", CONFIDENCE_TEMPLATE),
-                     skip_start_seconds=recording_options.get("skip_start_seconds") or 0)
+                     skip_start_seconds=recording_options.get("skip_start_seconds", DEFAULT_SKIP_START_SECONDS) or 0)
     project = _create_run_directory(source.parent / "_kpms", runs_dir)
     bins.to_csv(project / "jitter_by_confidence.csv", index=False)
     (project / "noise_calibration.json").write_text(json.dumps(estimates, indent=2) + "\n")
@@ -1668,8 +1671,8 @@ def fit_syllables(
             "added_noise_level": float(config["added_noise_level"]),
             "model_name": model_name, "num_models": num_models,
             "seed": seed, "selected_seed": selected_seed,
-            "interpolate_gap_frames": recording_options.get("interpolate_gap_frames") or 0,
-            "skip_start_seconds": recording_options.get("skip_start_seconds") or 0,
+            "interpolate_gap_frames": recording_options.get("interpolate_gap_frames", DEFAULT_INTERPOLATE_GAP_FRAMES) or 0,
+            "skip_start_seconds": recording_options.get("skip_start_seconds", DEFAULT_SKIP_START_SECONDS) or 0,
             "latent_dim": latent_dim,
             "ar_kappa": kappa if ar_only else kappa * ar_kappa_factor,
             "kappa": kappa,

@@ -108,8 +108,8 @@ class MergeTests(unittest.TestCase):
         self.assertAlmostEqual(frames.ear_confidence[0], 1.1)
         self.assertTrue(np.isnan(frames.ear_confidence[1]))
         _, segments, *_ = _prepare_recordings(self.output, bodyparts=("ear", "hip"),
-                                              stride=1, min_segment_frames=5)
-        self.assertEqual(len(segments), 4)
+                                              stride=1, min_segment_frames=5, skip_start_seconds=0)
+        self.assertEqual(len(segments), 2)
 
     def test_bad_later_input_does_not_publish_partial_output(self):
         first = self.recording("a", ["ear", "hip"])

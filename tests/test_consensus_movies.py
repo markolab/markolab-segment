@@ -147,7 +147,7 @@ class ConsensusMovieTests(unittest.TestCase):
         metrics_path = self.project / "fit_metrics.json"
         metrics_path.write_text(json.dumps({"source": str(source), "syllables_output": str(hard_path),
             "model_fps": 5., "model_name": "model-7", "final_iteration": 550, "syllable_order": [2, 0, 1]}))
-        km._save_preprocessing(self.project, None, fps=10., stride=2, bodyparts=self.parts,
+        km._save_preprocessing(self.project, None, fps=10., stride=2, bodyparts=self.parts, skip_start_seconds=0,
                                session_key="recording", timestamp_key="seconds", min_segment_frames=5)
         old_movie = self.project / "syllable_movies/top/syllable0.mp4"
         old_movie.parent.mkdir(parents=True)
