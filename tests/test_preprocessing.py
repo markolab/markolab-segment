@@ -42,6 +42,23 @@ class PreprocessingTests(unittest.TestCase):
                                  output=self.project / "labels.parquet", fps=90, stride=3)
         return prepare.call_args.kwargs
 
+    def test_new_run_directories_follow_input_and_runs_dir(self):
+        labels = self.project / "labels" / "syllables.parquet"
+        prepared = (None, {}, {"clip": np.zeros((10, 4, 3))}, km.BODY_PARTS, None, {}, {})
+        with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
+            km, "_prepare_recordings", return_value=prepared,
+        ), patch.object(km, "_prepare_model", side_effect=StopAfterPreparation) as model:
+            for command in (km.check_pca, km.fit_syllables, km.scan_kappa):
+                for root in (None, self.project / "custom"):
+                    with self.subTest(command=command.__name__, runs_dir=root):
+                        options = {"output": labels} if command is km.fit_syllables else {}
+                        with self.assertRaises(StopAfterPreparation):
+                            command(self.source, runs_dir=root, **options)
+                        run = model.call_args.args[1]
+                        self.assertEqual(run.parent, root or self.source.parent)
+                        self.assertTrue((run / "preprocessing.json").is_file())
+        self.assertTrue(labels.parent.is_dir())
+
     def test_checkpoint_restores_exact_recipe_and_vehicle_scales(self):
         normalization = {
             "subject_key": "mouse", "treatment_key": "condition", "vehicle_label": "PBS",

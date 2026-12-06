@@ -98,8 +98,8 @@ def jax_precision(single_precision):
         config.update("jax_enable_x64", previous)
 
 
-def _create_run_directory(anchor, runs_dir):
-    root = Path(runs_dir) if runs_dir is not None else anchor.parent / "_kpms"
+def _create_run_directory(default_root, runs_dir):
+    root = Path(runs_dir) if runs_dir is not None else default_root
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     project = root / f"{timestamp}-{uuid4()}"
     project.mkdir(parents=True)
@@ -576,7 +576,7 @@ def check_pca(
     del frame_keys, segments
     import keypoint_moseq as kpms
 
-    project = _create_run_directory(source, runs_dir)
+    project = _create_run_directory(source.parent, runs_dir)
     _save_preprocessing(project, normalization, fps=fps, stride=stride,
                         train_seconds=train_seconds, **recording_options)
     _prepare_model(kpms, project, training, parts, anterior, posterior, fps / stride,
@@ -766,7 +766,7 @@ def calibrate_noise(
                      coordinate_template=recording_options.get("coordinate_template", COORDINATE_TEMPLATE),
                      confidence_template=recording_options.get("confidence_template", CONFIDENCE_TEMPLATE),
                      skip_start_seconds=recording_options.get("skip_start_seconds") or 0)
-    project = _create_run_directory(source, runs_dir)
+    project = _create_run_directory(source.parent / "_kpms", runs_dir)
     bins.to_csv(project / "jitter_by_confidence.csv", index=False)
     (project / "noise_calibration.json").write_text(json.dumps(estimates, indent=2) + "\n")
     _plot_noise_calibration(bins, estimates, project)
@@ -1610,7 +1610,9 @@ def fit_syllables(
         if kappa is None:
             kappa = training_frames
             logger.debug("Defaulted kappa to %d sampled training frames", kappa)
-        project = _create_run_directory(output if output is not None else source, runs_dir)
+        if output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+        project = _create_run_directory(source.parent, runs_dir)
         _save_preprocessing(project, normalization, fps=fps, stride=stride, session_key=session_key,
                             timestamp_key=timestamp_key, **recording_options)
         if output is None:
@@ -1795,7 +1797,7 @@ def scan_kappa(
     model_fps = fps / stride
     parallel = False if serial else None
     prefix = "kappa"
-    project = _create_run_directory(source, runs_dir)
+    project = _create_run_directory(source.parent, runs_dir)
     _save_preprocessing(project, normalization, fps=fps, stride=stride,
                         train_seconds=train_seconds, **recording_options)
     config, data, metadata, pca = _prepare_model(

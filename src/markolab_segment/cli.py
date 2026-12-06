@@ -156,9 +156,6 @@ def _data_options(command):
                      help="Skip this much time from the start of each recording before gap handling. "
                           "Off by default, or inherited from the checkpoint when applying a completed fit."),
         click.option("--include-tail", is_flag=True, help="Include the three tail landmarks."),
-        click.option("--runs-dir", type=click.Path(file_okay=False, path_type=Path),
-                     help="Parent folder for timestamped runs. Defaults to _kpms beside "
-                          "the fit output or input parquet."),
         click.option("--verbose/--no-verbose", default=True,
                      help="Include CLI debug messages in addition to run progress."),
     )
@@ -170,6 +167,8 @@ def _data_options(command):
 def _recording_options(command):
     """Add model options alongside the shared recording options."""
     options = (
+        click.option("--runs-dir", type=click.Path(file_okay=False, path_type=Path),
+                     help="Parent folder for timestamped runs. Defaults to the directory containing the input Parquet."),
         click.option("--anterior", "--anterior-keypoint", multiple=True, default=ANTERIOR,
                      help="Front heading landmark. Repeat for multiple landmarks."),
         click.option("--posterior", "--posterior-keypoint", multiple=True, default=POSTERIOR,
@@ -316,6 +315,8 @@ def pca_cli(source, verbose, single_precision, **options):
 
 @click.command(context_settings={"show_default": True})
 @_data_options
+@click.option("--runs-dir", type=click.Path(file_okay=False, path_type=Path),
+              help="Parent folder for timestamped calibration runs. Defaults to _kpms beside the input Parquet.")
 @click.option("--confidence-bin-width", type=click.FloatRange(min=0, min_open=True), default=0.05,
               help="Confidence bin width; all three frames must fall in the same bin.")
 @click.option("--min-bin-samples", type=click.IntRange(min=3), default=200,
