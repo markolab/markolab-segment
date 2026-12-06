@@ -11,6 +11,7 @@ import warnings
 
 from click.testing import CliRunner
 import numpy as np
+import pandas as pd
 
 from markolab_segment import kpmoseq as km
 from markolab_segment.cli import cli, pca_cli, scan_cli
@@ -50,7 +51,7 @@ class PreprocessingTests(unittest.TestCase):
         other.touch()
         inputs = [str(other), str(self.source)]
         labels = self.project / "labels" / "syllables.parquet"
-        prepared = (None, {}, {"clip": np.zeros((10, 4, 3))}, km.BODY_PARTS, None, {}, {})
+        prepared = (None, {}, {"clip": np.zeros((10, 4, 3))}, km.BODY_PARTS, None, {}, {}, 100.)
         with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
             km, "_prepare_recordings", return_value=prepared,
         ), patch.object(km, "_prepare_model", side_effect=StopAfterPreparation) as model:
@@ -85,6 +86,52 @@ class PreprocessingTests(unittest.TestCase):
                 km.fit_syllables(paths, apply_checkpoint=self.project)
             self.assertEqual(prepare.call_args.args[0], paths)
             self.assertNotIn("sources", prepare.call_args.kwargs)
+
+    def test_scan_reports_seconds_from_timestamps_or_explicit_fps(self):
+        from matplotlib.figure import Figure
+
+        # Each recording spans both files, with a missing frame and a separate time origin.
+        ticks = np.delete(np.arange(60), 12)
+        frames = pd.DataFrame({"session": np.repeat(["a", "b"], len(ticks)),
+                               "seconds": np.r_[100 + ticks / 50, ticks / 50]})
+        for part in km.BODY_PARTS:
+            for axis in "xyz":
+                frames[f"{part}_{axis}_mm"] = 1.
+            frames[f"{part}_confidence"] = .9
+        other = self.project / "other.parquet"
+        frames.iloc[::2].to_parquet(self.source)
+        frames.iloc[1::2].to_parquet(other)
+        config = {**self.kpms.load_config.return_value, "cen_hypparams": {"sigmasq_loc": 1.},
+                  "error_estimator": {"slope": -1., "intercept": .5}}
+        for flags, source_fps in (([], 50.), (["--fps=60"], 60.)):
+            figure = Figure()
+            figure.subplots(1, 2)
+            self.kpms.plot_kappa_scan.return_value = figure, [5, 10]
+            with self.subTest(flags=flags), patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
+                km, "_prepare_model", return_value=(config, {}, {}, None),
+            ) as model, patch.object(km, "_fit_model"):
+                result = CliRunner().invoke(scan_cli, [
+                    "--kappa=100", "--kappa=1000", "--stride=2", "--skip-start-seconds=0",
+                    "--session-key=session", "--timestamp-key=seconds", *flags, str(self.source), str(other),
+                ], catch_exceptions=False)
+                self.assertEqual(result.exit_code, 0, result.output)
+                run = model.call_args.args[1]
+                self.assertAlmostEqual(model.call_args.args[6], source_fps / 2)
+                summary = pd.read_csv(run / "summary.csv").sort_values("kappa")
+                np.testing.assert_allclose(summary.source_fps, source_fps)
+                np.testing.assert_allclose(summary.model_fps, source_fps / 2)
+                np.testing.assert_array_equal(summary.stride, [2, 2])
+                np.testing.assert_allclose(summary.median_duration_seconds, np.array([5, 10]) * 2 / source_fps)
+                self.assertAlmostEqual(json.loads((run / "preprocessing.json").read_text())["fps"], source_fps)
+                self.assertTrue((run / "durations.png").is_file())
+                for ax in figure.axes:
+                    self.assertTrue(ax.get_ylabel().endswith("(s)"))
+                    self.assertAlmostEqual(float(ax.yaxis.get_major_formatter()(source_fps / 2)), 1.)
+
+        frames.loc[frames.session == "b", "seconds"] *= 2
+        frames.to_parquet(self.source)
+        with self.assertRaisesRegex(ValueError, "inconsistent frame rates"):
+            km.scan_kappa(self.source, session_key="session", timestamp_key="seconds", skip_start_seconds=0)
 
     def test_checkpoint_restores_exact_recipe_and_vehicle_scales(self):
         normalization = {

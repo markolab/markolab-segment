@@ -125,6 +125,10 @@ def _run(command, source, verbose, single_precision, options):
     click.echo(output)
 
 
+_source_fps = click.option("--fps", type=click.FloatRange(min=0, min_open=True), default=100.0,
+                           help="Source sampling rate in Hz.")
+
+
 def _data_options(command):
     """Add recording selection and coordinate options shared by all commands."""
     options = (
@@ -152,8 +156,6 @@ def _data_options(command):
                      help="Vehicle treatment value for size normalization (case-insensitive)."),
         click.option("--exclude-subject", "exclude_subjects", multiple=True,
                      help="Leave this mouse out of a size-normalized fit and unlabeled. Repeat as needed."),
-        click.option("--fps", type=click.FloatRange(min=0, min_open=True), default=100.0,
-                     help="Source sampling rate."),
         click.option("--skip-start-seconds", type=click.FloatRange(min=0), default=DEFAULT_SKIP_START_SECONDS,
                      help="Skip this many seconds at the start of each recording before gap handling. "
                           "Use 0 to keep the start. Checkpoint labeling reuses the saved setting."),
@@ -222,6 +224,7 @@ def _sampler_options(command):
 
 @click.command(context_settings={"show_default": True})
 @_recording_options
+@_source_fps
 @_sampler_options
 @click.option("--train-seconds", type=click.FloatRange(min=0),
               help="Training clip length per recording half. Defaults to all usable frames.")
@@ -292,6 +295,8 @@ def cli(sources, verbose, single_precision, **options):
 
 @click.command(context_settings={"show_default": True})
 @_recording_options
+@click.option("--fps", type=click.FloatRange(min=0, min_open=True),
+              help="Source sampling rate in Hz. Defaults to the rate inferred from Parquet timestamps.")
 @_sampler_options
 @click.option("--train-seconds", type=click.FloatRange(min=0), default=SCAN_TRAIN_SECONDS,
               help="Training clip length per recording half. Use 0 for all usable frames.")
@@ -307,12 +312,13 @@ def cli(sources, verbose, single_precision, **options):
 @click.option("--fit-iters", type=click.IntRange(min=1), default=SCAN_FIT_ITERS,
               help="Additional full-model iterations per candidate.")
 def scan_cli(sources, verbose, single_precision, **options):
-    """Compare candidate kappas across the input Parquet files and report median syllable durations."""
+    """Compare candidate kappas across the input Parquet files and report median syllable durations in seconds."""
     _run(scan_kappa, sources, verbose, single_precision, options)
 
 
 @click.command(context_settings={"show_default": True})
 @_recording_options
+@_source_fps
 @click.option("--train-seconds", type=click.FloatRange(min=0), default=0,
               help="Clip length per recording half for PCA. The default of 0 uses all usable frames at the chosen stride.")
 def pca_cli(sources, verbose, single_precision, **options):
@@ -322,6 +328,7 @@ def pca_cli(sources, verbose, single_precision, **options):
 
 @click.command(context_settings={"show_default": True})
 @_data_options
+@_source_fps
 @click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--runs-dir", type=click.Path(file_okay=False, path_type=Path),
               help="Parent folder for timestamped calibration runs. Defaults to _kpms beside the input Parquet.")

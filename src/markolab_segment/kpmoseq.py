@@ -212,6 +212,28 @@ def _vehicle_size_factors(frames, recordings, subjects, treatments, vehicle_labe
     return {mouse: reference / size for mouse, size in body_sizes.items()}
 
 
+def _infer_source_fps(recording_times, excluded_sessions, skip_start_seconds):
+    """Estimate a shared clock from within-recording intervals in seconds."""
+    rates = {}
+    for session, timestamps in recording_times:
+        if session in excluded_sessions:
+            continue
+        times = np.sort(timestamps.to_numpy(dtype=float))
+        if skip_start_seconds and len(times):
+            times = times[times.searchsorted(times[0] + skip_start_seconds):]
+        if len(times) >= 2:
+            rates[session] = 1 / np.median(np.diff(times))
+    if not rates or not all(np.isfinite(rate) and rate > 0 for rate in rates.values()):
+        raise ValueError("Cannot infer a finite FPS from the selected timestamps. "
+                         "Check the timestamp units and provide at least two frames per recording after trimming.")
+    slow, fast = min(rates, key=rates.get), max(rates, key=rates.get)
+    if not np.isclose(rates[fast], rates[slow], rtol=.05, atol=0):
+        raise ValueError(f"Recordings have inconsistent frame rates ({slow}: {rates[slow]:.4g} Hz, "
+                         f"{fast}: {rates[fast]:.4g} Hz). Scan different acquisition rates separately, "
+                         "or supply --fps if the recordings share a known rate.")
+    return float(np.median(list(rates.values())))
+
+
 def _prepare_recordings(
     source, *, bodyparts=BODY_PARTS, include_tail=False, session_key=SESSION_KEY,
     timestamp_key=TIMESTAMP_KEY, start_time_key=START_TIME_KEY,
@@ -224,8 +246,10 @@ def _prepare_recordings(
     movie_include_tail=False,
     selected_sessions=None, require_all_landmarks=True,
 ):
-    if not np.isfinite(fps) or fps <= 0 or not isinstance(stride, (int, np.integer)) or stride < 1:
-        raise ValueError("Provide a finite positive source frame rate and a positive integer stride.")
+    if fps is not None and (not np.isfinite(fps) or fps <= 0):
+        raise ValueError("Provide a finite positive source frame rate.")
+    if not isinstance(stride, (int, np.integer)) or stride < 1:
+        raise ValueError("Provide a positive integer stride.")
     if not np.isfinite(confidence_threshold) or not 0 <= confidence_threshold <= 1:
         raise ValueError("Confidence threshold must be finite and between 0 and 1.")
     if train_seconds == 0:
@@ -357,6 +381,9 @@ def _prepare_recordings(
         }
         logger.info("Using per-mouse size factors for %d mice (range %.4g–%.4g)",
                     len(set(subjects.values())), min(size_factors.values()), max(size_factors.values()))
+    if fps is None:
+        fps = _infer_source_fps(recordings[timestamp_key], excluded_sessions, skip_start_seconds)
+        logger.info("Inferred source rate %.6g Hz from %s", fps, timestamp_key)
     skipped_short = skipped_missing = 0
     skipped_warmup = 0
     bridged_gaps = 0
@@ -463,7 +490,7 @@ def _prepare_recordings(
         logger.info("Preserved missing time steps across %s short gaps; missing observations have zero confidence",
                     f"{bridged_gaps:,}")
     return (frames[frame_keys].copy(), segments, training, parts, size_normalization,
-            confidences, display_coordinates)
+            confidences, display_coordinates, fps)
 
 
 def _save_pca_scree(pca, project):
@@ -589,7 +616,7 @@ def check_pca(
 ):
     """Save PCA diagnostics for the selected recordings across one or more Parquet files."""
     sources = _parquet_paths(source)
-    frame_keys, segments, training, parts, normalization, confidences, _ = _prepare_recordings(
+    frame_keys, segments, training, parts, normalization, confidences, *_ = _prepare_recordings(
         sources, fps=fps, stride=stride, train_seconds=train_seconds, **recording_options,
     )
     del frame_keys, segments
@@ -763,7 +790,7 @@ def calibrate_noise(
     if not selected:
         raise ValueError("No vehicle recordings match the calibration selection.")
     logger.info("Calibrating temporal jitter on %d VEH recordings at the original %.3g Hz", len(selected), fps)
-    sidecar, segments, _, parts, normalization, confidences, _ = _prepare_recordings(
+    sidecar, segments, _, parts, normalization, confidences, *_ = _prepare_recordings(
         source, fps=fps, stride=1, train_seconds=None, interpolate_gap_frames=0,
         gap_factor=1 + timing_tolerance, min_segment_frames=3, selected_sessions=selected,
         require_all_landmarks=False, **recording_options,
@@ -1616,7 +1643,7 @@ def fit_syllables(
     if posterior_average and CONSENSUS_KEY in (session_key, timestamp_key, syllable_key):
         raise ValueError(f"{CONSENSUS_KEY!r} is reserved for posterior consensus calls.")
     (sidecar, segments, training, parts, normalization,
-     confidences, display_coordinates) = _prepare_recordings(
+     confidences, display_coordinates, _) = _prepare_recordings(
         sources, session_key=session_key, timestamp_key=timestamp_key,
         fps=fps, stride=stride, movie_include_tail=movie_include_tail, **recording_options,
     )
@@ -1792,7 +1819,7 @@ def fit_syllables(
 
 def scan_kappa(
     source, *, output=None, kappas=SCAN_KAPPAS, target_duration=TARGET_DURATION,
-    fps=100, stride=DEFAULT_STRIDE, anterior=ANTERIOR, posterior=POSTERIOR, latent_dim=6,
+    fps=None, stride=DEFAULT_STRIDE, anterior=ANTERIOR, posterior=POSTERIOR, latent_dim=6,
     ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=SCAN_AR_ITERS, fit_iters=SCAN_FIT_ITERS,
     serial=False, verbose=False, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS, skeleton_edges=(),
     nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False,
@@ -1809,7 +1836,7 @@ def scan_kappa(
     if len(kappas) < 2 or not all(np.isfinite(k) and k > 0 for k in kappas):
         raise ValueError("Provide at least two distinct, finite, positive kappa values.")
 
-    frame_keys, segments, training, parts, normalization, confidences, _ = _prepare_recordings(
+    frame_keys, segments, training, parts, normalization, confidences, _, fps = _prepare_recordings(
         sources, fps=fps, stride=stride, train_seconds=train_seconds, **recording_options
     )
     del frame_keys, segments
@@ -1817,6 +1844,7 @@ def scan_kappa(
     import keypoint_moseq as kpms
 
     model_fps = fps / stride
+    logger.info("Scan timing: %.6g Hz source, stride %d, %.6g model frames/s", fps, stride, model_fps)
     parallel = False if serial else None
     prefix = "kappa"
     project = _create_run_directory(sources[0].parent, runs_dir)
@@ -1848,6 +1876,9 @@ def scan_kappa(
         "ar_only": ar_only,
         "ar_kappa": np.asarray(kappas) * (1 if ar_only else ar_kappa_factor),
         "training_frames": training_frames,
+        "source_fps": fps,
+        "stride": stride,
+        "model_fps": model_fps,
         "sigmasq_loc": float(config["cen_hypparams"]["sigmasq_loc"]),
         "confidence_template": config["confidence_template"],
         "confidence_threshold": config["confidence_threshold"],
@@ -1860,6 +1891,11 @@ def scan_kappa(
         "target_duration_seconds": target_duration,
         "distance_to_target_seconds": np.abs(durations - target_duration),
     })
+    # Keypoint-MoSeq draws both duration panels in model frames.
+    for ax, label in zip(figure.axes, ("Median duration (s)", "Final median duration (s)")):
+        ax.yaxis.set_major_formatter(lambda frames, _: f"{frames / model_fps:.3g}")
+        ax.set_ylabel(label)
+    figure.tight_layout()
     figure.savefig(project / "durations.png", dpi=160)
     summary.sort_values("distance_to_target_seconds").to_csv(project / "summary.csv", index=False)
     for kappa, duration in zip(kappas, durations):

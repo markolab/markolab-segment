@@ -166,7 +166,7 @@ class PosteriorTests(unittest.TestCase):
         saved[208:210] = [.1, .2, .7]  # A valid segment in the unfinished final batch.
         saved[210:] = np.nan
         self.values = {key: np.tile([.2, .7, .1], (2, 1)) for key in ("104", "105")}
-        prepared = frames.copy(), segments, {}, [], None, None, {}
+        prepared = frames.copy(), segments, {}, [], None, None, {}, 5.
         args = ["--apply-checkpoint", str(self.project), "--resume-posterior-from", str(scratch),
                 "--apply-batch-size", "8", "--session-key", "recording", "--timestamp-key", "seconds",
                 "--fps", "5", "--stride", "1", "--syllable-movies", str(source)]

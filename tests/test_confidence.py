@@ -44,7 +44,7 @@ class ConfidenceTests(unittest.TestCase):
         )
 
     def test_mask_precedes_vehicle_size_calibration(self):
-        _, segments, _, _, normalization, scores, _ = self.prepare(size_normalize=True)
+        _, segments, _, _, normalization, scores, *_ = self.prepare(size_normalize=True)
         self.assertEqual(normalization["size_factors"], {"a": 1.5, "b": .75})
         pose = segments["recording_0_segment_0"][0]
         self.assertTrue(np.isnan(pose[:16]).all())
@@ -52,7 +52,7 @@ class ConfidenceTests(unittest.TestCase):
         np.testing.assert_allclose(np.linalg.norm(pose[16:, 0] - pose[16:, 1], axis=-1), 15)
 
         # Hip confidences are still required and masked when only shoulders are modeled.
-        *_, normalization, _, _ = km._prepare_recordings(
+        _, _, _, _, normalization, *_ = km._prepare_recordings(
             self.source, bodyparts=km.ANTERIOR, fps=10, stride=1,
             min_segment_frames=4, size_normalize=True,
         )
@@ -63,7 +63,7 @@ class ConfidenceTests(unittest.TestCase):
         self.frames.loc[24:29, column] = [.1, .5, .8, np.nan, np.inf, 1.2]
         self.frames = self.frames.rename(columns={f"{part}_confidence": f"score_{part}"
                                                  for part in self.parts})
-        _, segments, _, _, _, scores, _ = self.prepare(confidence_template="score_{part}")
+        _, segments, _, _, _, scores, *_ = self.prepare(confidence_template="score_{part}")
         key = "recording_1_segment_0"
         pose = segments[key][0]
         self.assertTrue(np.isnan(pose[[0, 3, 4], 0]).all())
@@ -75,13 +75,13 @@ class ConfidenceTests(unittest.TestCase):
             self.prepare(confidence_threshold=np.nan)
 
     def test_split_parquets_share_normalization_and_preserve_frame_order(self):
-        keys, segments, _, _, normalization, scores, _ = self.prepare(size_normalize=True, skip_start_seconds=1)
+        keys, segments, _, _, normalization, scores, *_ = self.prepare(size_normalize=True, skip_start_seconds=1)
         inputs = [self.source.with_name("vehicle-first.parquet"), self.source.with_name("rest.parquet")]
         # Split inside a recording. The second file also has an unrelated column.
         self.frames.iloc[:20].to_parquet(inputs[0])
         self.frames.iloc[20:].assign(extra=1).to_parquet(inputs[1])
         options = dict(bodyparts=self.parts, fps=10, stride=1, min_segment_frames=4, size_normalize=True)
-        joint_keys, joint_segments, _, _, joint_normalization, joint_scores, _ = km._prepare_recordings(inputs, **options)
+        joint_keys, joint_segments, _, _, joint_normalization, joint_scores, *_ = km._prepare_recordings(inputs, **options)
         pd.testing.assert_frame_equal(joint_keys, keys)
         self.assertEqual(joint_normalization, normalization)
         self.assertEqual(joint_segments.keys(), segments.keys())
@@ -99,7 +99,7 @@ class ConfidenceTests(unittest.TestCase):
     def test_vehicle_scale_is_fixed_across_treatments_and_all_xyz_axes(self):
         # A drug-induced width change must survive normalization.
         self.frames.loc[self.frames.session == "doi", "left_shoulder_z_mm"] += 3
-        _, segments, _, _, normalization, _, _ = self.prepare(size_normalize=True)
+        _, segments, _, _, normalization, *_ = self.prepare(size_normalize=True)
         for recording, (_, group) in enumerate(self.frames.groupby("session_uuid", sort=False)):
             raw = group[[f"{p}_{a}_mm" for p in self.parts for a in "xyz"]].to_numpy().reshape(-1, 4, 3)
             pose = segments[f"recording_{recording}_segment_0"][0]
@@ -111,7 +111,7 @@ class ConfidenceTests(unittest.TestCase):
             self.prepare(size_normalize=True, size_factors={"a": -1., "b": 1.})
 
     def test_training_clip_with_no_observed_landmark_is_skipped(self):
-        _, segments, training, _, _, _, _ = self.prepare(train_seconds=.6)
+        _, segments, training, *_ = self.prepare(train_seconds=.6)
         self.assertIn("recording_0_segment_0", segments)
         self.assertNotIn("recording_0_segment_0_clip_0", training)
         self.assertIn("recording_0_segment_0_clip_1", training)
@@ -122,7 +122,7 @@ class ConfidenceTests(unittest.TestCase):
         recording = self.frames.session_uuid == "a-doi"
         self.frames.loc[recording & (self.frames.timestamp >= 1.2), "timestamp"] += .6
         self.frames.loc[recording & (self.frames.timestamp >= .6), "timestamp"] += .5
-        _, segments, _, _, _, scores, _ = self.prepare()
+        _, segments, _, _, _, scores, *_ = self.prepare()
         key = "recording_1_segment_0"
         pose, rows, indices = segments[key]
         self.assertEqual((len(pose), len(rows)), (17, 12))
@@ -135,7 +135,7 @@ class ConfidenceTests(unittest.TestCase):
 
     def test_partial_xyz_observation_is_masked_as_one_keypoint(self):
         self.frames.loc[24, "left_shoulder_x_mm"] = np.nan
-        _, segments, _, _, _, scores, _ = self.prepare()
+        _, segments, _, _, _, scores, *_ = self.prepare()
         self.assertTrue(np.isnan(segments["recording_1_segment_0"][0][0, 0]).all())
         self.assertEqual(scores["recording_1_segment_0"][0, 0], 0)
 
@@ -151,13 +151,13 @@ class ConfidenceTests(unittest.TestCase):
         np.testing.assert_equal(sampled_scores[[0, 1, 3, 4]], .8)
         np.testing.assert_array_equal(indices, [0, 0, 1, 2, 3, 3, 4])
 
-        _, _, training, _, _, confidences, _ = self.prepare(train_seconds=.6)
+        _, _, training, _, _, confidences, *_ = self.prepare(train_seconds=.6)
         for key, clip in training.items():
             self.assertEqual(confidences[key].shape, clip.shape[:2])
             np.testing.assert_array_equal(confidences[key] == 0, np.isnan(clip).any(axis=-1))
 
     def test_model_and_labeling_receive_actual_confidences(self):
-        _, segments, training, parts, _, confidences, _ = self.prepare()
+        _, segments, training, parts, _, confidences, *_ = self.prepare()
         kpms = Mock()
         config = {}
         kpms.setup_project.side_effect = lambda project, **kwargs: config.update(kwargs)
@@ -236,7 +236,7 @@ class ConfidenceTests(unittest.TestCase):
             self.assertEqual(displayed[6][key].shape, pose.shape)
 
     def test_labeling_keeps_display_tail_out_of_sampler(self):
-        _, segments, _, parts, _, confidences, _ = self.prepare()
+        _, segments, _, parts, _, confidences, *_ = self.prepare()
         key = "recording_1_segment_0"
         pose = segments[key][0]
         display = np.concatenate([pose, np.full((len(pose), 3, 3), np.nan)], axis=1)

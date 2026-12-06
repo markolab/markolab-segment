@@ -96,7 +96,7 @@ class ConsensusMovieTests(unittest.TestCase):
         marginals = np.tile([.45, .1, .45], (len(self.pose), 1))
         hard = pd.array([1] * 12, dtype="Int32")
         hard[4:6] = pd.NA
-        prepared = self.frames.copy(), self.segments, {}, self.parts, None, {}, {}
+        prepared = self.frames.copy(), self.segments, {}, self.parts, None, {}, {}, 10.
         poses = {"r": self.pose}
         results = {"r": {"syllable": np.ones(6, dtype=int), "centroid": self.pose.mean(axis=1),
                          "heading": np.zeros(6)}}
