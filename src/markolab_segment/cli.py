@@ -23,6 +23,7 @@ from .kpmoseq import (
     MIN_SEGMENT_FRAMES,
     NAN_WARNING_THRESHOLD,
     POSTERIOR,
+    RECONSTRUCTION_CONFIDENCE_FACTOR,
     SCAN_AR_ITERS,
     SCAN_FIT_ITERS,
     SCAN_KAPPAS,
@@ -44,6 +45,53 @@ from .kpmoseq import (
 )
 
 logger = logging.getLogger(__package__)
+
+
+@click.command()
+@click.argument("sources", nargs=-1, required=True, type=click.Path(exists=True, path_type=Path))
+@click.option("--denoise", is_flag=True,
+              help="Fit heading-aligned PCA to measured landmarks (camera score >= 0.5), including the tail. "
+                   "Linearly fill gaps of up to five frames between trusted points on the same clock segment. "
+                   "Requires left and right shoulders and hips.")
+@click.option("--cable-repair", is_flag=True,
+              help="Use the 99th-percentile detector for XY and local motion at the 95th percentile for Z. "
+                   "Uses both ears to check the snout when available. Enables denoising with 10 PCs by default.")
+@click.option("--denoise-pcs", type=click.IntRange(min=1),
+              help="Maximum number of components. Defaults to 5 with --denoise and 10 with --cable-repair.")
+@click.option("--detect-outliers/--no-detect-outliers", default=True, show_default=True,
+              help="With --denoise, apply PCA only to brief body-landmark excursions above the cable-free "
+                   "99th-percentile cutoffs. Disable to apply PCA to all supported observations.")
+@click.option("--reconstruction-confidence-factor", type=click.FloatRange(0, 1),
+              default=RECONSTRUCTION_CONFIDENCE_FACTOR, show_default=True,
+              help="Multiply each reconstructed landmark's camera score by this factor for kinematics and fitting. "
+                   "1 keeps the camera score. With --no-detect-outliers this applies to every reconstructed pose.")
+@click.option("--kinematics", is_flag=True,
+              help="Include confidence-masked posture, centroid speeds, body and path turning, and turning coverage.")
+@click.option("--kinematics-confidence-threshold", type=click.FloatRange(min=0), default=CONFIDENCE_THRESHOLD,
+              show_default=True, help="Minimum output confidence for each landmark contributing to a measure.")
+@click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path),
+              help="New frame-level Parquet file for markolab-segment-train-kpms.")
+def merge_cli(sources, output, denoise, cable_repair, denoise_pcs, detect_outliers, reconstruction_confidence_factor,
+              kinematics, kinematics_confidence_threshold):
+    """Merge 3D keypoint HDF5 files, or search directories for merged_keypoints.h5.
+
+    Each recording needs its matching TOML and reference-camera TIFF. The TIFF
+    can sit beside the HDF5 or in the session's _bground directory. Recordings
+    must share landmark names. Z is height above the floor in mm. Each landmark
+    uses its highest available camera score. Denoised tables also record the
+    original score and reconstruction flag for each landmark. Cable repair also
+    records <part>_cable_z_repaired and, when present, snout_rejected. A rejected
+    snout has missing XYZ and zero effective confidence.
+    """
+    from .merge import merge_keypoints
+
+    try:
+        click.echo(merge_keypoints(sources, output, denoise=denoise, cable_repair=cable_repair,
+                                   denoise_pcs=denoise_pcs, detect_outliers=detect_outliers, kinematics=kinematics,
+                                   reconstruction_confidence_factor=reconstruction_confidence_factor,
+                                   kinematics_confidence_threshold=kinematics_confidence_threshold))
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 def _run(command, source, verbose, single_precision, options):

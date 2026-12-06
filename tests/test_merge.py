@@ -1,0 +1,395 @@
+"""Exercise the HDF5 import through the merge CLI and the fitting data loader."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from click.testing import CliRunner
+import h5py
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+import tifffile
+import toml
+
+from markolab_segment.cli import merge_cli
+from markolab_segment.cable_repair import repair_cable_pose
+from markolab_segment.denoise import denoise_pose, reconstruct_pose
+from markolab_segment.kpmoseq import ANTERIOR, BODY_PARTS, POSTERIOR, _prepare_recordings
+
+
+class MergeTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.output = self.root / "merged.parquet"
+
+    def recording(self, name, parts, *, embedded=True, times=None):
+        session = self.root / name
+        source = session / "_proc" / "keypoints" / "merged_keypoints.h5"
+        source.parent.mkdir(parents=True)
+        background = session / "_bground"
+        background.mkdir()
+        tifffile.imwrite(background / "ref.tiff", np.array([[800, 1600]], dtype="uint16"))
+        if times is None:
+            times = np.r_[np.arange(6), np.arange(8, 14)] / 100 + 10
+        with h5py.File(source, "w") as h5:
+            h5["roi"] = [[1, 0]]
+            xyz = np.zeros((len(times), len(parts), 3), dtype="float32")
+            xyz[:, :, 2] = 195 + np.arange(len(parts))
+            h5["merged_keypoints_smooth"] = xyz
+            scores = np.full((*xyz.shape[:2], 2), .6, dtype="float32")
+            scores[0, 0] = [np.nan, 1.1]
+            scores[1, 0] = np.nan
+            h5["merged_keypoints_confidence"] = scores
+            if embedded:
+                h5["device_timestamp_ref"] = times
+            else:
+                pd.DataFrame({"device_timestamp_ref": times}).to_csv(
+                    source.parent.parent / "timestamps.txt", index=False)
+        with source.with_suffix(".toml").open("w") as stream:
+            toml.dump({
+                "start_time": "2026-01-01T12:00:00", "reference_camera": "ref",
+                "camera_parameters": {"zscale": 4}, "user_input": {"subject": name, "session": "veh"},
+                "kpoints": {"node_mapping": {part: i for i, part in enumerate(parts)}},
+            }, stream)
+        return source
+
+    def merge(self, *sources):
+        return CliRunner().invoke(merge_cli, [*map(str, sources), "-o", str(self.output)])
+
+    def test_merge_uses_each_recordings_mapping_clock_and_floor(self):
+        source = self.recording("a", ["ear", "hip"])
+        self.recording("b", ["hip", "ear"], embedded=False)
+        result = self.merge(self.root, source)
+        self.assertEqual(result.exit_code, 0, result.output)
+        frames = pd.read_parquet(self.output)
+        self.assertEqual(frames.groupby("session_uuid").size().tolist(), [12, 12])
+        np.testing.assert_array_equal(frames["ear_z_mm"], [5.] * 12 + [4.] * 12)
+        np.testing.assert_allclose(frames.groupby("subject").timestamp.first(), 0)
+        np.testing.assert_allclose(frames.groupby("subject").timestamp.last(), .13)
+        self.assertAlmostEqual(frames.ear_confidence[0], 1.1)
+        self.assertTrue(np.isnan(frames.ear_confidence[1]))
+        _, segments, *_ = _prepare_recordings(self.output, bodyparts=("ear", "hip"),
+                                              stride=1, min_segment_frames=5)
+        self.assertEqual(len(segments), 4)
+
+    def test_bad_later_input_does_not_publish_partial_output(self):
+        first = self.recording("a", ["ear", "hip"])
+        second = self.recording("b", ["ear", "hip"])
+        with h5py.File(second, "r+") as h5:
+            h5["device_timestamp_ref"][1] = h5["device_timestamp_ref"][0]
+        result = self.merge(first, second)
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn(str(second), result.output)
+        self.assertIn("timestamp", result.output)
+        self.assertFalse(self.output.exists())
+
+    def test_all_frame_reconstruction_scales_scores_and_preserves_camera_scores(self):
+        parts = ["left_ear", *POSTERIOR, *ANTERIOR]
+        source = self.recording("cable", parts, times=10 + np.arange(12) / 100)
+        with h5py.File(source, "r+") as h5:
+            xyz = h5["merged_keypoints_smooth"]
+            xyz[:, :, 0] = np.arange(12)[:, None] + [22, 0, 0, 18, 18]
+            xyz[5, 0, 2] = 100  # Cable briefly appears 95 mm above the ear.
+            xyz[6:8, 1, :] = np.nan
+            h5["merged_keypoints_confidence"][6:8, 1, :] = .05
+        self.assertEqual(self.merge(source).exit_code, 0)
+        original = pd.read_parquet(self.output)
+        self.assertEqual(original.left_ear_z_mm[5], 100)
+        self.assertTrue(original.left_hip_z_mm[6:8].isna().all())
+
+        self.output = self.root / "denoised.parquet"
+        result = self.merge("--denoise", "--no-detect-outliers", "--reconstruction-confidence-factor", .25, source)
+        self.assertEqual(result.exit_code, 0, result.output)
+        denoised = pd.read_parquet(self.output)
+        np.testing.assert_allclose(denoised.left_ear_z_mm, 5)
+        np.testing.assert_allclose(denoised.left_hip_z_mm, 4)
+        np.testing.assert_allclose(denoised.left_hip_x_mm, np.arange(12), atol=1e-5)
+        keys = ["session_uuid", "timestamp"]
+        pd.testing.assert_frame_equal(denoised[keys], original[keys])
+        for part in parts:
+            self.assertTrue(denoised[f"{part}_reconstructed"].all())
+            np.testing.assert_array_equal(denoised[f"{part}_confidence_raw"], original[f"{part}_confidence"])
+            np.testing.assert_array_equal(denoised[f"{part}_confidence"], original[f"{part}_confidence"] * .25)
+        self.assertEqual(pq.read_schema(self.output).metadata[b"reconstruction_confidence_factor"], b"0.25")
+
+    def test_denoise_short_recordings_with_wholly_missing_coordinates(self):
+        mapping = {p: i for i, p in enumerate((*ANTERIOR, *POSTERIOR))}
+        for length in (1, 2, 4, 8):
+            with self.subTest(length=length):
+                xyz = np.full((length, len(mapping), 3), np.nan)
+                xyz[:, 0, 0] = 3
+                pose = denoise_pose(xyz, np.ones(xyz.shape[:2]), np.arange(length)/100, mapping,
+                                    n_pcs=5, detect_outliers=False)
+                self.assertTrue(np.isnan(pose).all())
+
+    def test_interpolate_only_bracketed_gaps_in_device_time(self):
+        parts = [*ANTERIOR, *POSTERIOR, "snout"]
+        mapping = {part: i for i, part in enumerate(parts)}
+        times = np.cumsum(np.resize([.008, .011, .012], 60))
+        times[30:] += .4
+        xyz = np.zeros((len(times), len(parts), 3))
+        xyz[:, :2, 0] = 20
+        xyz[:, -1] = times[:, None] * [3, 5, -8]
+        original = xyz.copy()
+        scores = np.ones(xyz.shape[:2])
+        for gap in (slice(0, 2), slice(8, 13), slice(17, 23), slice(29, 31), slice(58, 60)):
+            scores[gap, -1] = .1
+            xyz[gap, -1] = 1000
+        xyz[10, -1, 2] = np.nan
+        for selective in (True, False):
+            with self.subTest(selective=selective):
+                pose, repaired = reconstruct_pose(xyz, scores, times, mapping, n_pcs=5,
+                                                  detect_outliers=selective)
+                np.testing.assert_allclose(pose[8:13, -1], original[8:13, -1])
+                self.assertTrue(repaired[8:13, -1].all())
+                for gap in (slice(0, 2), slice(17, 23), slice(29, 31), slice(58, 60)):
+                    self.assertTrue(np.isnan(pose[gap, -1]).all())
+                    self.assertFalse(repaired[gap, -1].any())
+
+    def test_pca_uses_visible_landmarks_on_incomplete_frames(self):
+        parts = [*ANTERIOR, *POSTERIOR, "left_ear", "snout", "tail_tip"]
+        mapping = {part: i for i, part in enumerate(parts)}
+        times = np.arange(240) / 100
+        xyz = np.zeros((len(times), len(parts), 3))
+        xyz[:, :2, 0] = 20
+        signal = 8 * np.sin(times * 4)
+        xyz[:, 4:, 2] = signal[:, None] * [1, 2, 3]
+        scores = np.ones(xyz.shape[:2])
+        # One shoulder is never tracked. The ear overlaps each of the partially
+        # observed snout and tail, so all three can still train a shared mode.
+        scores[:, 0] = .1
+        scores[:120, -1] = .1
+        scores[120:, -2] = .1
+        pose, repaired = reconstruct_pose(xyz, scores, times, mapping, n_pcs=1, detect_outliers=False)
+        xyz[scores < .5] = -1e6
+        alternate, mask = reconstruct_pose(xyz, scores, times, mapping, n_pcs=1, detect_outliers=False)
+        np.testing.assert_array_equal(repaired, mask)
+        np.testing.assert_allclose(pose, alternate, equal_nan=True)
+        self.assertTrue(np.isnan(pose[:, 0]).all())
+        for part, rows, scale in ((4, slice(10, 230), 1), (5, slice(10, 110), 2), (6, slice(130, 230), 3)):
+            self.assertTrue(repaired[rows, part].all())
+            np.testing.assert_allclose(pose[rows, part, 2], signal[rows] * scale, atol=.15)
+
+    def test_flagged_shoulders_can_be_reconstructed_from_the_visible_torso(self):
+        mapping = {part: i for i, part in enumerate(BODY_PARTS)}
+        t = np.arange(180) / 100
+        xyz = np.zeros((len(t), len(mapping), 3))
+        offsets = {"back_bottom": (2, 0), "back_middle_lower": (7, 0), "back_middle_upper": (12, 0),
+                   "back_top": (17, 0), "left_hip": (0, 4), "right_hip": (0, -4),
+                   "left_shoulder": (20, 4), "right_shoulder": (20, -4),
+                   "left_ear": (25, 3), "right_ear": (25, -3)}
+        for part, (x, y) in offsets.items():
+            xyz[:, mapping[part], 0] = x * np.cos(t) - y * np.sin(t) + 8 * t
+            xyz[:, mapping[part], 1] = x * np.sin(t) + y * np.cos(t)
+        ids = [mapping[p] for p in ANTERIOR]
+        for height in (40, 100):
+            corrupted = xyz.copy()
+            corrupted[80:92, ids] += [5, -3, height]
+            pose, repaired = reconstruct_pose(corrupted, np.ones(xyz.shape[:2]), t, mapping,
+                                              n_pcs=5, detect_outliers=True)
+            self.assertTrue(repaired[80:92, ids].all())
+            np.testing.assert_allclose(pose[80:92, ids], xyz[80:92, ids], atol=.01)
+
+    def test_no_reconstruction_keeps_the_camera_score(self):
+        parts = [*ANTERIOR, *POSTERIOR, "snout"]
+        source = self.recording("stationary", parts)
+        with h5py.File(source, "r+") as h5:
+            h5["merged_keypoints_smooth"][:, -1] = np.nan
+            h5["merged_keypoints_confidence"][1, 0] = .6
+        for mode in ("--detect-outliers", "--no-detect-outliers"):
+            self.output = self.root / f"{mode}.parquet"
+            result = self.merge("--denoise", mode, "--reconstruction-confidence-factor", 0, source)
+            self.assertEqual(result.exit_code, 0, result.output)
+            frames = pd.read_parquet(self.output)
+            self.assertFalse(frames.snout_reconstructed.any())
+            np.testing.assert_array_equal(frames.snout_confidence, frames.snout_confidence_raw)
+            if mode == "--detect-outliers":
+                self.assertFalse(frames.left_shoulder_reconstructed.any())
+                np.testing.assert_array_equal(frames.left_shoulder_confidence, frames.left_shoulder_confidence_raw)
+
+    def test_conservative_repair_only_changes_the_flagged_body_landmark(self):
+        parts = [*reversed(BODY_PARTS), "tail_tip"]
+        times = np.arange(160) / 100
+        times[90:] += 1
+        source = self.recording("cable", parts, times=times)
+        ear, tail = parts.index("right_ear"), parts.index("tail_tip")
+        with h5py.File(source, "r+") as h5:
+            xyz = h5["merged_keypoints_smooth"]
+            xyz[:, :, 2] = np.full(xyz.shape[:2], 190.)
+            xyz[:, :, 0] = np.tile([20 if p in ANTERIOR else 0 for p in parts], (len(times), 1))
+            xyz[40:43, ear, 2] = 150
+            xyz[55, tail, 2] = 100
+            xyz[65, ear, 2] = 150
+            h5["merged_keypoints_confidence"][1, 0] = .6
+            h5["merged_keypoints_confidence"][65, ear, :] = .1
+            xyz[88:92, ear, 2] = 150  # No observations bracket this event within either block.
+        self.assertEqual(self.merge(source).exit_code, 0)
+        original = pd.read_parquet(self.output)
+        self.output = self.root / "selective.parquet"
+        result = self.merge("--denoise", "--kinematics", source)
+        self.assertEqual(result.exit_code, 0, result.output)
+        selective = pd.read_parquet(self.output)
+        np.testing.assert_allclose(selective.right_ear_z_mm[40:43], 10)
+        mask = np.zeros(len(times), dtype=bool)
+        mask[36:47] = True  # The padded repair window includes observations equal to the input.
+        mask[65] = True  # One low-confidence observation between trusted neighbors.
+        np.testing.assert_array_equal(selective.right_ear_reconstructed, mask)
+        for part in parts:
+            np.testing.assert_array_equal(selective[f"{part}_confidence_raw"], original[f"{part}_confidence"])
+            if part != "right_ear":
+                self.assertFalse(selective[f"{part}_reconstructed"].any())
+        self.assertTrue(selective.centroid_head_z_mm[36:47].isna().all())  # .6 * .8 falls below .5.
+        self.assertTrue(np.isfinite(selective.centroid_head_z_mm[[35, 47]]).all())
+        expected = original.copy()
+        expected.loc[40:42, "right_ear_z_mm"] = 10
+        expected.loc[65, "right_ear_z_mm"] = 10
+        expected.loc[mask, "right_ear_confidence"] *= .8
+        pd.testing.assert_frame_equal(selective[original.columns], expected, atol=1e-5, rtol=0)
+        for factor in (0., 1.):
+            self.output = self.root / f"factor-{factor}.parquet"
+            result = self.merge("--denoise", "--reconstruction-confidence-factor", factor, source)
+            self.assertEqual(result.exit_code, 0, result.output)
+            frames = pd.read_parquet(self.output)
+            np.testing.assert_array_equal(frames.right_ear_reconstructed, mask)
+            np.testing.assert_array_equal(frames.right_ear_z_mm, selective.right_ear_z_mm)
+            np.testing.assert_array_equal(frames.right_ear_confidence,
+                                         np.where(mask, original.right_ear_confidence * factor,
+                                                  original.right_ear_confidence))
+
+    def test_heading_alignment_round_trip_and_cli_pc_count(self):
+        parts = [*ANTERIOR, *POSTERIOR, "snout"]
+        times = np.arange(180) / 100
+        source = self.recording("turning", parts, times=times)
+        yaw = np.repeat([0., 1.7, -2.5], 60)
+        x, y = np.array([[20, 20, 0, 0, 30], [-4, 4, -5, 5, 0]])
+        with h5py.File(source, "r+") as h5:
+            xyz = h5["merged_keypoints_smooth"]
+            cos, sin = np.cos(yaw)[:, None], np.sin(yaw)[:, None]
+            xyz[:, :, 0] = 50 + cos * x - sin * y
+            xyz[:, :, 1] = 60 + sin * x + cos * y
+            xyz[:, 0, 2] = 190 + 3 * np.sin(12 * times)
+            xyz[:, 1, 2] = 190 + 3 * np.cos(12 * times)
+            original = xyz[:]
+        inside = (np.arange(len(times)) % 60 > 10) & (np.arange(len(times)) % 60 < 50)
+        z_errors = []
+        for k in (1, 5):
+            self.output = self.root / f"aligned-{k}.parquet"
+            result = self.merge("--denoise", "--no-detect-outliers", "--denoise-pcs", k, source)
+            self.assertEqual(result.exit_code, 0, result.output)
+            result = pd.read_parquet(self.output)
+            np.testing.assert_allclose(result.loc[inside, [f"{p}_x_mm" for p in parts]],
+                                       original[inside, :, 0], atol=1e-4)
+            np.testing.assert_allclose(result.loc[inside, [f"{p}_y_mm" for p in parts]],
+                                       original[inside, :, 1], atol=1e-4)
+            z_errors.append(np.abs(result.left_shoulder_z_mm[inside] - (200 - original[inside, 0, 2])).mean())
+        self.assertLess(z_errors[1], z_errors[0] / 5)
+
+    def test_invalid_denoising_options(self):
+        source = self.recording("unnamed", ["ear", "hip"])
+        self.assertIn("left_shoulder", self.merge("--denoise", source).output)
+        self.assertIn("--denoise-pcs", self.merge("--denoise", "--denoise-pcs", 0, source).output)
+        for factor in (-.1, 1.1, "nan"):
+            result = self.merge("--denoise", "--reconstruction-confidence-factor", factor, source)
+            self.assertNotEqual(result.exit_code, 0)
+            self.assertIn("factor", result.output)
+        self.assertFalse(self.output.exists())
+
+    def test_cable_repair_cli_separates_height_repairs_and_rejected_snouts(self):
+        parts = [*reversed(BODY_PARTS), "snout"]
+        times = np.arange(180) / 100
+        source = self.recording("cable", parts, times=times)
+        ear, snout = parts.index("right_ear"), parts.index("snout")
+        x = np.zeros(len(parts))
+        x[[parts.index(p) for p in ANTERIOR]] = 20
+        x[[parts.index(p) for p in ("left_ear", "right_ear", "snout")]] = 30
+        y = [5 * (int(p.startswith("right")) - int(p.startswith("left"))) for p in parts]
+        # The body rises and falls during the ear occlusion. Linear interpolation
+        # of the ear's endpoints alone would flatten the real lift.
+        lift = np.zeros(len(times))
+        lift[28:37] = [0, 2, 4, 6, 8, 6, 4, 2, 0]
+        with h5py.File(source, "r+") as h5:
+            xyz = h5["merged_keypoints_smooth"]
+            xyz[:, :, 0] = np.broadcast_to(x, xyz.shape[:2])
+            xyz[:, :, 1] = np.broadcast_to(y, xyz.shape[:2])
+            xyz[:, :, 2] = np.broadcast_to(190 - lift[:, None], xyz.shape[:2])
+            xyz[30:35, ear, 2] -= 8  # Above the liberal cutoff only.
+            xyz[30:35, ear, 0] += 2
+            xyz[72:75, snout, 2] -= 35
+            xyz[110:113, snout, 2] -= 35
+            xyz[110:113, snout, 0] += 27
+            xyz[140, snout, 2] -= 35
+            xyz[140:, snout, 0] += 27  # One abrupt XY step with only 13.5 mm of interpolation error.
+            h5["merged_keypoints_confidence"][:] = .9
+
+        result = self.merge("--cable-repair", "--kinematics", source)
+        self.assertEqual(result.exit_code, 0, result.output)
+        frames = pd.read_parquet(self.output)
+        metadata = pq.read_schema(self.output).metadata
+        self.assertEqual(metadata[b"denoiser"], b"cable-repair")
+        self.assertEqual(metadata[b"denoise_pcs"], b"10")
+        rows = np.arange(30, 35)
+        np.testing.assert_allclose(frames.right_ear_z_mm[rows], 10 + lift[rows], atol=1e-5)
+        np.testing.assert_allclose(frames.right_ear_x_mm[rows], 32)
+        self.assertTrue(frames.right_ear_cable_z_repaired[rows].all())
+        self.assertTrue(frames.right_ear_reconstructed[rows].all())
+        np.testing.assert_allclose(frames.right_ear_confidence[rows], .9 * .8)
+        self.assertFalse(frames.left_hip_reconstructed.any())
+
+        rows = np.arange(72, 75)
+        np.testing.assert_allclose(frames.snout_z_mm[rows], 10)
+        np.testing.assert_allclose(frames.snout_x_mm[rows], 30)
+        self.assertTrue(frames.snout_cable_z_repaired[rows].all())
+        np.testing.assert_allclose(frames.snout_confidence[rows], .9 * .8)
+        rows = [110, 111, 112, 140]
+        np.testing.assert_array_equal(np.flatnonzero(frames.snout_rejected), rows)
+        snout_measures = ["snout_x_mm", "snout_y_mm", "snout_z_mm", "snout_height_mm"]
+        self.assertTrue(frames.loc[rows, snout_measures].isna().all().all())
+        self.assertFalse(frames.snout_reconstructed[rows].any())
+        np.testing.assert_array_equal(frames.snout_confidence[rows], 0)
+        np.testing.assert_allclose(frames.snout_confidence_raw, .9)
+
+        self.output = self.root / "override.parquet"
+        result = self.merge("--denoise", "--cable-repair", "--denoise-pcs", 3, source)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(pq.read_schema(self.output).metadata[b"denoise_pcs"], b"3")
+        self.output = self.root / "conflicting.parquet"
+        result = self.merge("--cable-repair", "--no-detect-outliers", source)
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("--no-detect-outliers", result.output)
+        self.assertFalse(self.output.exists())
+
+    def test_cable_repair_respects_missing_references_and_clock_breaks(self):
+        parts = [*ANTERIOR, *POSTERIOR, "back_top", "right_ear", "snout"]
+        mapping = {p: i for i, p in enumerate(parts)}
+        t = np.arange(150) / 100
+        t[81:] += 1
+        xyz = np.zeros((len(t), len(parts), 3))
+        xyz[:, :2, 0] = 20
+        xyz[:, :, 2] = 10 + t[:, None]  # Collinear references force the timed linear fallback.
+        xyz[40:43, -2, 2] += 8
+        xyz[79:83, -2, 2] += 30  # No same-block bracket around either half.
+        xyz[50:54, -1] += 50  # The recording has only one ear.
+        scores = np.ones(xyz.shape[:2])
+        scores[110:118, -2] = .1
+        pose, reconstructed, local_z, rejected = repair_cable_pose(xyz, scores, t, mapping)
+        self.assertTrue(local_z[40:43, -2].all())
+        np.testing.assert_allclose(pose[40:43, -2, 2], 10 + t[40:43])
+        np.testing.assert_array_equal(pose[79:83, -2], xyz[79:83, -2])
+        self.assertFalse(local_z[79:83].any())
+        np.testing.assert_array_equal(pose[:, -1], xyz[:, -1])
+        self.assertFalse(rejected.any())
+        self.assertTrue(np.isnan(pose[110:118, -2]).all())
+        self.assertFalse(reconstructed[110:118, -2].any())
+
+    def test_optional_kinematics_threshold_leaves_exported_keypoints_intact(self):
+        source = self.recording("tracked", [*ANTERIOR, *POSTERIOR, "snout"])
+        result = self.merge("--kinematics", "--kinematics-confidence-threshold", .7, source)
+        self.assertEqual(result.exit_code, 0, result.output)
+        frames = pd.read_parquet(self.output)
+        self.assertTrue(frames.rearing_height_mm.isna().all())
+        self.assertTrue(frames.snout_height_mm.isna().all())
+        np.testing.assert_allclose(frames.snout_z_mm, 1)
+        np.testing.assert_allclose(frames.snout_confidence, .6)
