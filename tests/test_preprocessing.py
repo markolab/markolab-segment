@@ -9,9 +9,11 @@ import unittest
 from unittest.mock import Mock, patch
 import warnings
 
+from click.testing import CliRunner
 import numpy as np
 
 from markolab_segment import kpmoseq as km
+from markolab_segment.cli import cli, pca_cli, scan_cli
 
 
 class StopAfterPreparation(Exception):
@@ -43,21 +45,44 @@ class PreprocessingTests(unittest.TestCase):
         return prepare.call_args.kwargs
 
     def test_new_run_directories_follow_input_and_runs_dir(self):
+        other = self.project / "elsewhere" / self.source.name
+        other.parent.mkdir()
+        other.touch()
+        inputs = [str(other), str(self.source)]
         labels = self.project / "labels" / "syllables.parquet"
         prepared = (None, {}, {"clip": np.zeros((10, 4, 3))}, km.BODY_PARTS, None, {}, {})
         with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
             km, "_prepare_recordings", return_value=prepared,
         ), patch.object(km, "_prepare_model", side_effect=StopAfterPreparation) as model:
-            for command in (km.check_pca, km.fit_syllables, km.scan_kappa):
+            for command in (pca_cli, cli, scan_cli):
                 for root in (None, self.project / "custom"):
-                    with self.subTest(command=command.__name__, runs_dir=root):
-                        options = {"output": labels} if command is km.fit_syllables else {}
+                    with self.subTest(command=command.name, runs_dir=root):
+                        options = ["--output", str(labels)] if command is cli else []
+                        if root is not None:
+                            options.extend(["--runs-dir", str(root)])
                         with self.assertRaises(StopAfterPreparation):
-                            command(self.source, runs_dir=root, **options)
+                            CliRunner().invoke(command, [*options, *inputs], catch_exceptions=False)
                         run = model.call_args.args[1]
-                        self.assertEqual(run.parent, root or self.source.parent)
-                        self.assertTrue((run / "preprocessing.json").is_file())
+                        self.assertEqual(run.parent, root or other.parent)
+                        recipe = json.loads((run / "preprocessing.json").read_text())
+                        self.assertEqual(recipe["sources"], [str(Path(path).resolve()) for path in inputs])
         self.assertTrue(labels.parent.is_dir())
+
+    def test_checkpoint_requires_original_input_list_in_order(self):
+        paths = [self.source, self.project / "other.parquet"]
+        self.metrics["source"] = [str(path) for path in paths]
+        (self.project / "fit_metrics.json").write_text(json.dumps(self.metrics))
+        km._save_preprocessing(self.project, None, fps=90, stride=3, sources=paths)
+        with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
+            km, "_prepare_recordings", side_effect=StopAfterPreparation,
+        ) as prepare:
+            for inputs in (paths[:1], paths[::-1]):
+                with self.assertRaisesRegex(ValueError, "same order"):
+                    km.fit_syllables(inputs, apply_checkpoint=self.project)
+            with self.assertRaises(StopAfterPreparation):
+                km.fit_syllables(paths, apply_checkpoint=self.project)
+            self.assertEqual(prepare.call_args.args[0], paths)
+            self.assertNotIn("sources", prepare.call_args.kwargs)
 
     def test_checkpoint_restores_exact_recipe_and_vehicle_scales(self):
         normalization = {

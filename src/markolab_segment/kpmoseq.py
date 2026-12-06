@@ -7,6 +7,7 @@ from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 import json
 import logging
+from os import PathLike
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -107,7 +108,15 @@ def _create_run_directory(default_root, runs_dir):
     return project
 
 
-def _save_preprocessing(project, normalization, *, fps, stride, session_key=SESSION_KEY,
+def _parquet_paths(source):
+    """Accept a single input path or an ordered collection of paths."""
+    paths = [Path(source)] if isinstance(source, (str, PathLike)) else list(map(Path, source))
+    if not paths:
+        raise ValueError("Provide at least one input Parquet file.")
+    return paths
+
+
+def _save_preprocessing(project, normalization, *, fps, stride, sources=(), session_key=SESSION_KEY,
                         timestamp_key=TIMESTAMP_KEY, **options):
     """Keep the recording recipe alongside the model, including fixed VEH scales."""
     recipe = {
@@ -118,6 +127,8 @@ def _save_preprocessing(project, normalization, *, fps, stride, session_key=SESS
         **options, "fps": fps, "stride": stride,
         "session_key": session_key, "timestamp_key": timestamp_key,
     }
+    if sources:
+        recipe["sources"] = [str(path.resolve()) for path in sources]
     if normalization is not None:
         recipe.update(normalization, size_normalize=True)
         pd.Series(normalization["size_factors"], name="scale_factor").rename_axis("subject").to_csv(
@@ -258,19 +269,23 @@ def _prepare_recordings(
         required.append(start_time_key)
     if len(required) != len(set(required)):
         raise ValueError("Frame keys, coordinate columns, and metadata columns must be distinct.")
-    missing = sorted(set(required) - set(read_schema(source).names))
-    if missing:
-        hint = " Set --confidence-template to match the merged score columns." if (
-            set(missing) & set(confidence_columns)
-        ) else ""
-        raise ValueError(f"Missing Parquet columns: {', '.join(missing)}.{hint}")
-
     filters = [(start_time_key, ">=", since)] if since is not None else []
     if selected_sessions is not None:
         filters.append((session_key, "in", list(selected_sessions)))
     logger.debug("Reading %d Parquet columns with filter %s", len(read_columns), filters)
-    frames = pd.read_parquet(source, engine="pyarrow", columns=read_columns,
-                             filters=filters or None).reset_index(drop=True)
+    batches = []
+    for path in _parquet_paths(source):
+        logger.info("Reading recordings from %s", path)
+        missing = sorted(set(required) - set(read_schema(path).names))
+        if missing:
+            hint = " Set --confidence-template to match the merged score columns." if (
+                set(missing) & set(confidence_columns)
+            ) else ""
+            raise ValueError(f"{path}: Missing Parquet columns: {', '.join(missing)}.{hint}")
+        batches.append(pd.read_parquet(path, engine="pyarrow", columns=read_columns, filters=filters or None))
+        logger.debug("Selected %d rows from %s", len(batches[-1]), path)
+    frames = batches[0].reset_index(drop=True) if len(batches) == 1 else pd.concat(batches, ignore_index=True)
+    del batches
     if frames.empty:
         raise ValueError("No rows match the recording selection.")
     if not pd.api.types.is_numeric_dtype(frames[timestamp_key]):
@@ -568,16 +583,16 @@ def check_pca(
     added_noise_level=ADDED_NOISE_LEVEL,
     **recording_options,
 ):
-    """Save PCA diagnostics for the selected training data."""
-    source = Path(source)
+    """Save PCA diagnostics for the selected recordings across one or more Parquet files."""
+    sources = _parquet_paths(source)
     frame_keys, segments, training, parts, normalization, confidences, _ = _prepare_recordings(
-        source, fps=fps, stride=stride, train_seconds=train_seconds, **recording_options,
+        sources, fps=fps, stride=stride, train_seconds=train_seconds, **recording_options,
     )
     del frame_keys, segments
     import keypoint_moseq as kpms
 
-    project = _create_run_directory(source.parent, runs_dir)
-    _save_preprocessing(project, normalization, fps=fps, stride=stride,
+    project = _create_run_directory(sources[0].parent, runs_dir)
+    _save_preprocessing(project, normalization, fps=fps, stride=stride, sources=sources,
                         train_seconds=train_seconds, **recording_options)
     _prepare_model(kpms, project, training, parts, anterior, posterior, fps / stride,
                    latent_dim, skeleton_edges, nan_warning_threshold=nan_warning_threshold,
@@ -1476,8 +1491,9 @@ def fit_syllables(
     consensus_movies=None, consensus_movie_dir=None,
     **recording_options,
 ):
-    """Fit syllables and write them with the chosen frame keys to a Parquet file."""
-    source = Path(source)
+    """Fit syllables across the input Parquets and write one label table on their combined frame grid."""
+    sources = _parquet_paths(source)
+    source_paths = [str(path.resolve()) for path in sources]
     default_output = output is None
     reuse_posteriors = False
     saved_probabilities = None
@@ -1545,11 +1561,13 @@ def fit_syllables(
             output = Path(metrics["syllables_output"])
         if posterior_only:
             syllable_key = metrics.get("syllable_key", syllable_key)
-        if Path(metrics["source"]).resolve() != source.resolve():
-            raise ValueError("SOURCE must match the source of the completed fit.")
+        saved_paths = _parquet_paths(metrics["source"])
+        if [str(path.resolve()) for path in saved_paths] != source_paths:
+            raise ValueError("Provide the same input Parquet files in the same order as the completed fit.")
         recipe_path = project / "preprocessing.json"
         if recipe_path.exists():
             recipe = json.loads(recipe_path.read_text())
+            recipe.pop("sources", None)
             fps, stride = recipe.pop("fps"), recipe.pop("stride")
             session_key, timestamp_key = recipe.pop("session_key"), recipe.pop("timestamp_key")
             if recipe.get("since") is not None:
@@ -1595,7 +1613,7 @@ def fit_syllables(
         raise ValueError(f"{CONSENSUS_KEY!r} is reserved for posterior consensus calls.")
     (sidecar, segments, training, parts, normalization,
      confidences, display_coordinates) = _prepare_recordings(
-        source, session_key=session_key, timestamp_key=timestamp_key,
+        sources, session_key=session_key, timestamp_key=timestamp_key,
         fps=fps, stride=stride, movie_include_tail=movie_include_tail, **recording_options,
     )
     labeled_mask = None
@@ -1612,8 +1630,8 @@ def fit_syllables(
             logger.debug("Defaulted kappa to %d sampled training frames", kappa)
         if output is not None:
             output.parent.mkdir(parents=True, exist_ok=True)
-        project = _create_run_directory(source.parent, runs_dir)
-        _save_preprocessing(project, normalization, fps=fps, stride=stride, session_key=session_key,
+        project = _create_run_directory(sources[0].parent, runs_dir)
+        _save_preprocessing(project, normalization, fps=fps, stride=stride, sources=sources, session_key=session_key,
                             timestamp_key=timestamp_key, **recording_options)
         if output is None:
             output = project / "syllables.parquet"
@@ -1637,7 +1655,7 @@ def fit_syllables(
         iteration = ar_iters + full_iters
         since = recording_options.get("since")
         _save_fit_metrics(kpms, project, model, data, iteration, model_fps, {
-            "source": str(source.resolve()),
+            "source": source_paths[0] if len(source_paths) == 1 else source_paths,
             "syllables_output": str(output.resolve()),
             "syllable_key": syllable_key,
             "training_frames": training_frames,
@@ -1778,7 +1796,7 @@ def scan_kappa(
     added_noise_level=ADDED_NOISE_LEVEL, seed=0, **recording_options,
 ):
     """Compare syllable durations and return the timestamped run directory."""
-    source = Path(source)
+    sources = _parquet_paths(source)
     if output is not None and runs_dir is not None:
         raise ValueError("Specify either the runs directory or its output alias.")
     if output is not None:
@@ -1788,7 +1806,7 @@ def scan_kappa(
         raise ValueError("Provide at least two distinct, finite, positive kappa values.")
 
     frame_keys, segments, training, parts, normalization, confidences, _ = _prepare_recordings(
-        source, fps=fps, stride=stride, train_seconds=train_seconds, **recording_options
+        sources, fps=fps, stride=stride, train_seconds=train_seconds, **recording_options
     )
     del frame_keys, segments
     training_frames = sum(map(len, training.values()))
@@ -1797,8 +1815,8 @@ def scan_kappa(
     model_fps = fps / stride
     parallel = False if serial else None
     prefix = "kappa"
-    project = _create_run_directory(source.parent, runs_dir)
-    _save_preprocessing(project, normalization, fps=fps, stride=stride,
+    project = _create_run_directory(sources[0].parent, runs_dir)
+    _save_preprocessing(project, normalization, fps=fps, stride=stride, sources=sources,
                         train_seconds=train_seconds, **recording_options)
     config, data, metadata, pca = _prepare_model(
         kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges,

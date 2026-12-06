@@ -125,7 +125,6 @@ def _run(command, source, verbose, single_precision, options):
 def _data_options(command):
     """Add recording selection and coordinate options shared by all commands."""
     options = (
-        click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path)),
         click.option("--session-key", default=SESSION_KEY, help="Column identifying each recording."),
         click.option("--timestamp-key", default=TIMESTAMP_KEY, help="Frame time column in seconds."),
         click.option("--start-time-key", default=START_TIME_KEY, help="Date column used by --since."),
@@ -167,8 +166,9 @@ def _data_options(command):
 def _recording_options(command):
     """Add model options alongside the shared recording options."""
     options = (
+        click.argument("sources", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False, path_type=Path)),
         click.option("--runs-dir", type=click.Path(file_okay=False, path_type=Path),
-                     help="Parent folder for timestamped runs. Defaults to the directory containing the input Parquet."),
+                     help="Parent folder for timestamped runs. Defaults to the directory containing the first input Parquet."),
         click.option("--anterior", "--anterior-keypoint", multiple=True, default=ANTERIOR,
                      help="Front heading landmark. Repeat for multiple landmarks."),
         click.option("--posterior", "--posterior-keypoint", multiple=True, default=POSTERIOR,
@@ -244,7 +244,7 @@ def _sampler_options(command):
 @click.option("--apply-serial/--apply-parallel", default=None,
               help="Set message passing for labeling only. By default, follows --serial.")
 @click.option("--apply-checkpoint", type=click.Path(exists=True, file_okay=False, path_type=Path),
-              help="Label SOURCE from a completed run without refitting, reusing its saved preprocessing.")
+              help="Label the original Parquet files in their original order using a completed fit.")
 @click.option("--posterior-average", is_flag=True,
               help="Add consensus_syllable to the label Parquet, save framewise probabilities, "
                    "and render separate hard-label and consensus movie sets.")
@@ -278,9 +278,9 @@ def _sampler_options(command):
 @click.option("--syllable-movie-grid", type=(click.IntRange(min=1), click.IntRange(min=1)),
               default=SYLLABLE_MOVIE_GRID, metavar="ROWS COLS",
               help="Grid dimensions for --syllable-movies. Each tile is one example bout.")
-def cli(source, verbose, single_precision, **options):
-    """Fit Keypoint-MoSeq to SOURCE and write frame-level syllables to Parquet."""
-    _run(fit_syllables, source, verbose, single_precision, options)
+def cli(sources, verbose, single_precision, **options):
+    """Fit a shared Keypoint-MoSeq model across the input Parquet files and write frame-level syllables."""
+    _run(fit_syllables, sources, verbose, single_precision, options)
 
 
 @click.command(context_settings={"show_default": True})
@@ -299,22 +299,23 @@ def cli(source, verbose, single_precision, **options):
               help="AR fitting iterations per candidate.")
 @click.option("--fit-iters", type=click.IntRange(min=1), default=SCAN_FIT_ITERS,
               help="Additional full-model iterations per candidate.")
-def scan_cli(source, verbose, single_precision, **options):
-    """Compare candidate kappas and report their median syllable durations."""
-    _run(scan_kappa, source, verbose, single_precision, options)
+def scan_cli(sources, verbose, single_precision, **options):
+    """Compare candidate kappas across the input Parquet files and report median syllable durations."""
+    _run(scan_kappa, sources, verbose, single_precision, options)
 
 
 @click.command(context_settings={"show_default": True})
 @_recording_options
 @click.option("--train-seconds", type=click.FloatRange(min=0), default=SCAN_TRAIN_SECONDS,
               help="Training clip length per recording half. Use 0 for all usable frames.")
-def pca_cli(source, verbose, single_precision, **options):
-    """Inspect pose PCA and cumulative variance before fitting syllables."""
-    _run(check_pca, source, verbose, single_precision, options)
+def pca_cli(sources, verbose, single_precision, **options):
+    """Inspect shared pose PCA and cumulative variance across the input Parquet files."""
+    _run(check_pca, sources, verbose, single_precision, options)
 
 
 @click.command(context_settings={"show_default": True})
 @_data_options
+@click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--runs-dir", type=click.Path(file_okay=False, path_type=Path),
               help="Parent folder for timestamped calibration runs. Defaults to _kpms beside the input Parquet.")
 @click.option("--confidence-bin-width", type=click.FloatRange(min=0, min_open=True), default=0.05,

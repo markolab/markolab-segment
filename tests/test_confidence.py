@@ -74,6 +74,27 @@ class ConfidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Confidence threshold"):
             self.prepare(confidence_threshold=np.nan)
 
+    def test_split_parquets_share_normalization_and_preserve_frame_order(self):
+        keys, segments, _, _, normalization, scores, _ = self.prepare(size_normalize=True)
+        inputs = [self.source.with_name("vehicle-first.parquet"), self.source.with_name("rest.parquet")]
+        # Split inside a recording. The second file also has an unrelated column.
+        self.frames.iloc[:20].to_parquet(inputs[0])
+        self.frames.iloc[20:].assign(extra=1).to_parquet(inputs[1])
+        options = dict(bodyparts=self.parts, fps=10, stride=1, min_segment_frames=4, size_normalize=True)
+        joint_keys, joint_segments, _, _, joint_normalization, joint_scores, _ = km._prepare_recordings(inputs, **options)
+        pd.testing.assert_frame_equal(joint_keys, keys)
+        self.assertEqual(joint_normalization, normalization)
+        self.assertEqual(joint_segments.keys(), segments.keys())
+        for key, (pose, rows, _) in segments.items():
+            np.testing.assert_allclose(joint_segments[key][0], pose, equal_nan=True)
+            np.testing.assert_array_equal(joint_segments[key][1], rows)
+            np.testing.assert_array_equal(joint_scores[key], scores[key])
+        with self.assertRaisesRegex(ValueError, "uniquely identify each frame"):
+            km._prepare_recordings([self.source, inputs[1]], **options)
+        self.frames.drop(columns="left_hip_confidence").to_parquet(inputs[1])
+        with self.assertRaisesRegex(ValueError, r"rest\.parquet.*left_hip_confidence"):
+            km._prepare_recordings(inputs, **options)
+
     def test_vehicle_scale_is_fixed_across_treatments_and_all_xyz_axes(self):
         # A drug-induced width change must survive normalization.
         self.frames.loc[self.frames.session == "doi", "left_shoulder_z_mm"] += 3
