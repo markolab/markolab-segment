@@ -127,6 +127,8 @@ def _run(command, source, verbose, single_precision, options):
 
 _source_fps = click.option("--fps", type=click.FloatRange(min=0, min_open=True), default=100.0,
                            help="Source sampling rate in Hz.")
+_inferred_fps = click.option("--fps", type=click.FloatRange(min=0, min_open=True),
+                             help="Source sampling rate in Hz. Defaults to the rate inferred from Parquet timestamps.")
 
 
 def _data_options(command):
@@ -224,7 +226,7 @@ def _sampler_options(command):
 
 @click.command(context_settings={"show_default": True})
 @_recording_options
-@_source_fps
+@_inferred_fps
 @_sampler_options
 @click.option("--train-seconds", type=click.FloatRange(min=0),
               help="Training clip length per recording half. Defaults to all usable frames.")
@@ -295,8 +297,7 @@ def cli(sources, verbose, single_precision, **options):
 
 @click.command(context_settings={"show_default": True})
 @_recording_options
-@click.option("--fps", type=click.FloatRange(min=0, min_open=True),
-              help="Source sampling rate in Hz. Defaults to the rate inferred from Parquet timestamps.")
+@_inferred_fps
 @_sampler_options
 @click.option("--train-seconds", type=click.FloatRange(min=0), default=SCAN_TRAIN_SECONDS,
               help="Training clip length per recording half. Use 0 for all usable frames.")

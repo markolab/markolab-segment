@@ -85,7 +85,24 @@ class PreprocessingTests(unittest.TestCase):
             with self.assertRaises(StopAfterPreparation):
                 km.fit_syllables(paths, apply_checkpoint=self.project)
             self.assertEqual(prepare.call_args.args[0], paths)
+            self.assertEqual((prepare.call_args.kwargs["fps"], prepare.call_args.kwargs["stride"]), (90, 3))
             self.assertNotIn("sources", prepare.call_args.kwargs)
+
+    def test_training_uses_parquet_rate_or_cli_override(self):
+        frames = pd.DataFrame({"session_uuid": "mouse", "timestamp": np.arange(150) / 50,
+                               "nose_x_mm": 1., "nose_y_mm": 2., "nose_z_mm": 3., "nose_confidence": .9})
+        frames.to_parquet(self.source)
+        with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
+            km, "_prepare_model", side_effect=StopAfterPreparation,
+        ) as model:
+            for flags, fps in (([], 50.), (["--fps=60"], 60.)):
+                with self.subTest(flags=flags), self.assertRaises(StopAfterPreparation):
+                    CliRunner().invoke(cli, ["--bodypart=nose", "--stride=2", *flags, str(self.source)],
+                                       catch_exceptions=False)
+                self.assertAlmostEqual(model.call_args.args[6], fps / 2)
+                recipe = json.loads((model.call_args.args[1] / "preprocessing.json").read_text())
+                self.assertAlmostEqual(recipe["fps"], fps)
+                self.assertEqual(recipe["stride"], 2)
 
     def test_scan_reports_seconds_from_timestamps_or_explicit_fps(self):
         from matplotlib.figure import Figure

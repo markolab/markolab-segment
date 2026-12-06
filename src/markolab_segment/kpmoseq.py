@@ -229,7 +229,7 @@ def _infer_source_fps(recording_times, excluded_sessions, skip_start_seconds):
     slow, fast = min(rates, key=rates.get), max(rates, key=rates.get)
     if not np.isclose(rates[fast], rates[slow], rtol=.05, atol=0):
         raise ValueError(f"Recordings have inconsistent frame rates ({slow}: {rates[slow]:.4g} Hz, "
-                         f"{fast}: {rates[fast]:.4g} Hz). Scan different acquisition rates separately, "
+                         f"{fast}: {rates[fast]:.4g} Hz). Process different acquisition rates separately, "
                          "or supply --fps if the recordings share a known rate.")
     return float(np.median(list(rates.values())))
 
@@ -1509,7 +1509,7 @@ def _align_movie_bout(pose, model_center, torso, onset, heading, *, anterior=(),
 
 def fit_syllables(
     source, *, output=None, syllable_key=SYLLABLE_KEY, session_key=SESSION_KEY,
-    timestamp_key=TIMESTAMP_KEY, fps=100, stride=DEFAULT_STRIDE, anterior=ANTERIOR, posterior=POSTERIOR,
+    timestamp_key=TIMESTAMP_KEY, fps=None, stride=DEFAULT_STRIDE, anterior=ANTERIOR, posterior=POSTERIOR,
     latent_dim=6, kappa=None, ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=50,
     fit_iters=500, apply_iters=100, serial=False, verbose=False, runs_dir=None, skeleton_edges=(),
     apply_batch_size=APPLY_BATCH_SIZE, apply_checkpoint=None, apply_serial=None,
@@ -1581,7 +1581,6 @@ def fit_syllables(
 
     parallel = False if serial else None
     apply_parallel = parallel if apply_serial is None else not apply_serial
-    model_fps = fps / stride
     if apply_checkpoint is not None:
         if runs_dir is not None:
             raise ValueError("Checkpoint application writes diagnostics to the existing run directory.")
@@ -1604,11 +1603,14 @@ def fit_syllables(
             if recipe.get("since") is not None:
                 recipe["since"] = datetime.fromisoformat(recipe["since"])
             recording_options.update(recipe)
-            model_fps = fps / stride
             logger.info("Restored the checkpoint's preprocessing, frame rate, and frame keys from %s", recipe_path)
         else:
+            if fps is None:
+                fps = 100.0  # Historical source-rate default for fits without a preprocessing recipe.
             logger.warning("Legacy checkpoint has no preprocessing.json; verify frame keys, coordinate template, "
                            "frame rate, and gap settings against the original command.")
+        if not np.isclose(fps / stride, metrics["model_fps"]):
+            raise ValueError("Set --fps and --stride to match the checkpoint's model frame rate.")
         config = kpms.load_config(project)
         config.setdefault("added_noise_level", metrics.get("added_noise_level", ADDED_NOISE_LEVEL))
         if not np.isfinite(config["added_noise_level"]) or config["added_noise_level"] < 0:
@@ -1621,8 +1623,6 @@ def fit_syllables(
             confidence_threshold=config.get("confidence_threshold", CONFIDENCE_THRESHOLD),
         )
         logger.info("Using checkpoint confidence mask and error regression from config.yml")
-        if not np.isclose(model_fps, metrics["model_fps"]):
-            raise ValueError("Set --fps and --stride to match the checkpoint's model frame rate.")
         if ar_only and not metrics.get("ar_only", False):
             raise ValueError("--ar-only requires an AR-only checkpoint.")
         ar_only = metrics.get("ar_only", False)
@@ -1643,10 +1643,12 @@ def fit_syllables(
     if posterior_average and CONSENSUS_KEY in (session_key, timestamp_key, syllable_key):
         raise ValueError(f"{CONSENSUS_KEY!r} is reserved for posterior consensus calls.")
     (sidecar, segments, training, parts, normalization,
-     confidences, display_coordinates, _) = _prepare_recordings(
+     confidences, display_coordinates, fps) = _prepare_recordings(
         sources, session_key=session_key, timestamp_key=timestamp_key,
         fps=fps, stride=stride, movie_include_tail=movie_include_tail, **recording_options,
     )
+    model_fps = fps / stride
+    logger.info("Model timing: %.6g Hz source, stride %d, %.6g model frames/s", fps, stride, model_fps)
     labeled_mask = None
     if posterior_only and output.exists():
         original = pd.read_parquet(output, columns=[session_key, timestamp_key, syllable_key])
