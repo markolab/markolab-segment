@@ -1,5 +1,6 @@
 """Heading-aligned pose PCA and selective repair of brief upward cable artifacts."""
 
+import logging
 import warnings
 
 import numpy as np
@@ -8,6 +9,7 @@ from scipy.signal import savgol_filter
 
 from .kpmoseq import ANTERIOR, CONFIDENCE_THRESHOLD, POSTERIOR, TORSO_PARTS
 
+logger = logging.getLogger(__name__)
 
 # Reference neighbors and cable-free 99th percentiles (mm) of relative height
 # and its excursion above a local median. Calibrated on alternating 30 s blocks.
@@ -153,6 +155,7 @@ def _masked_pca(aligned, measured, train, n_pcs):
     # use the original observation masks for both frame scores and loadings.
     eigenvalues, vectors = np.linalg.eigh(training.T @ training)
     rank = min(n_pcs, np.count_nonzero(eigenvalues > max(1e-10, eigenvalues[-1] * 1e-10)))
+    logger.debug("Fitting masked PCA with %d PCs on %d heading-aligned frames", rank, len(training))
     basis = vectors.T[::-1][:rank]  # eigh returns eigenvalues in increasing order.
     patterns, inverse = np.unique(measured & (counts > 0), axis=0, return_inverse=True)
     groups = [(np.flatnonzero(inverse == i), np.repeat(parts, 3))
@@ -173,7 +176,7 @@ def _masked_pca(aligned, measured, train, n_pcs):
     scores = project()
     if rank and not observed[train][:, counts > 0].all():
         prev_error = np.inf
-        for _ in range(20):
+        for iteration in range(1, 21):
             design = np.column_stack((np.ones(len(scores)), scores))
             loadings = np.zeros_like(basis)
             error = 0.
@@ -187,6 +190,7 @@ def _masked_pca(aligned, measured, train, n_pcs):
                 error += np.sum((values - design[rows] @ coeff) ** 2)
             basis = np.linalg.svd(loadings, full_matrices=False)[2]
             scores = project()
+            logger.debug("Masked PCA iteration %d, squared residual %.6g", iteration, error)
             if abs(prev_error - error) <= 1e-4 * max(1., error):
                 break
             prev_error = error
@@ -198,6 +202,7 @@ def _pca_pose(pose, measured, mapping, blocks, n_pcs):
     center, yaw, trusted = _body_frame(pose, measured, mapping)
     prediction = np.full(pose.shape, np.nan)
     if trusted.sum() < 3:
+        logger.debug("Skipping PCA reconstruction: fewer than three frames have a reliable heading")
         return prediction
     learned = measured[trusted].any(axis=0)
     valid = np.isfinite(yaw) & measured[:, learned].any(axis=1)
@@ -231,7 +236,9 @@ def _observations(xyz, scores, times, mapping):
 def _reconstruct(xyz, reliable, times, mapping, blocks, flagged, *, n_pcs, detect_outliers):
     measured = reliable & ~flagged
     pose, filled = _short_fills(xyz, measured, times, blocks)
+    logger.debug("Interpolated %d landmark observations across short gaps", filled.sum())
     if detect_outliers and not flagged.any():
+        logger.debug("Skipping PCA reconstruction: no body landmark outliers detected")
         return pose, filled
     model_pose = pose
     if detect_outliers:

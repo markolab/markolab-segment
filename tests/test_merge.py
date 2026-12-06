@@ -69,8 +69,31 @@ class MergeTests(unittest.TestCase):
                     output.parent.mkdir()
                 result = runner.invoke(merge_cli, [str(source)])
                 self.assertEqual(result.exit_code, 0, result.output)
-                self.assertEqual(result.output.strip(), str(output))
+                self.assertEqual(result.stdout.splitlines()[-1], str(output))
                 self.assertEqual(pq.ParquetFile(output).metadata.num_rows, 12)
+
+    def test_no_sources_discovers_and_logs_nested_recordings(self):
+        runner = CliRunner()
+        with runner.isolated_filesystem():
+            self.root = Path.cwd()
+            first = self.recording("a", ["ear", "hip"])
+            second = self.recording("group/b", ["ear", "hip"])
+            Path("unrelated.h5").touch()
+            result = runner.invoke(merge_cli, [])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn(f"Input file: {first}", result.output)
+            self.assertIn(f"Input file: {second}", result.output)
+            self.assertIn("Saved 24 rows from 2 recordings", result.output)
+            frames = pd.read_parquet("_kpms/kinematics_dataframe.parqet", columns=["source_file"])
+            self.assertEqual(frames.source_file.value_counts().to_dict(), {str(first): 12, str(second): 12})
+
+    def test_no_sources_in_empty_directory(self):
+        runner = CliRunner()
+        with runner.isolated_filesystem():
+            result = runner.invoke(merge_cli, [])
+            self.assertNotEqual(result.exit_code, 0)
+            self.assertIn(f"No merged_keypoints.h5 files found under {Path.cwd()}", result.output)
+            self.assertFalse(Path("_kpms").exists())
 
     def test_merge_uses_each_recordings_mapping_clock_and_floor(self):
         source = self.recording("a", ["ear", "hip"])

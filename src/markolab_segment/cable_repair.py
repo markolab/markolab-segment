@@ -1,11 +1,14 @@
 """Selective XY reconstruction and local height repair for overhead cable artifacts."""
 
+import logging
+
 import numpy as np
 import pandas as pd
 
 from .denoise import _observations, _outlier_mask, _reconstruct, _runs
 from .kpmoseq import BODY_PARTS
 
+logger = logging.getLogger(__name__)
 
 # Cable-free 95th percentiles (mm) for the same two features as the 99th-percentile detector.
 _HEIGHT_CUTOFFS = {
@@ -116,8 +119,10 @@ def _snout_height(xyz, trusted, times, blocks, mapping):
 def repair_cable_pose(xyz, scores, times, mapping, *, n_pcs=10):
     """Return pose, any-reconstruction mask, local-Z repair mask, and snout rejection mask."""
     reliable, blocks = _observations(xyz, scores, times, mapping)
+    logger.debug("Detecting cable excursions in %d continuous clock segments", len(blocks))
     conservative = _outlier_mask(xyz, reliable, times, mapping, blocks)
     height_flags = conservative | _outlier_mask(xyz, reliable, times, mapping, blocks, cutoffs=_HEIGHT_CUTOFFS)
+    logger.debug("Checking snout motion relative to both ears")
     height, rejected = _snout_height(xyz, reliable & ~height_flags, times, blocks, mapping)
     snout = mapping.get("snout")
     fixed = np.isfinite(height)
@@ -127,6 +132,7 @@ def repair_cable_pose(xyz, scores, times, mapping, *, n_pcs=10):
     pose, reconstructed = _reconstruct(xyz, reliable, times, mapping, blocks, conservative,
                                        n_pcs=n_pcs, detect_outliers=True)
     repaired_z = np.zeros_like(reconstructed)
+    logger.debug("Estimating local height repairs for %d flagged landmark observations", height_flags.sum())
     _repair_body_height(xyz, pose, reliable, height_flags, times, blocks, mapping, repaired_z)
     if snout is not None:
         pose[fixed, snout, :2] = xyz[fixed, snout, :2]

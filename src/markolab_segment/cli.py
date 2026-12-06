@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 import logging
 import os
 from pathlib import Path
+import sys
 from time import monotonic
 
 import click
@@ -48,7 +49,7 @@ logger = logging.getLogger(__package__)
 
 
 @click.command()
-@click.argument("sources", nargs=-1, required=True, type=click.Path(exists=True, path_type=Path))
+@click.argument("sources", nargs=-1, type=click.Path(exists=True, path_type=Path))
 @click.option("--denoise", is_flag=True,
               help="Fit heading-aligned PCA to measured landmarks (camera score >= 0.5), including the tail. "
                    "Linearly fill gaps of up to five frames between trusted points on the same clock segment. "
@@ -72,9 +73,12 @@ logger = logging.getLogger(__package__)
 @click.option("-o", "--output", default="_kpms/kinematics_dataframe.parqet", show_default=True,
               type=click.Path(dir_okay=False, path_type=Path),
               help="New frame-level Parquet file for markolab-segment-train-kpms, relative to the working directory.")
-def merge_cli(sources, output, denoise, cable_repair, denoise_pcs, detect_outliers, reconstruction_confidence_factor,
-              kinematics, kinematics_confidence_threshold):
-    """Merge 3D keypoint HDF5 files, or search directories for merged_keypoints.h5.
+@click.option("--verbose/--no-verbose", default=True, help="Include debug details alongside merge progress.")
+def merge_cli(sources, verbose, **options):
+    """Merge 3D keypoint HDF5 files into one Parquet file.
+
+    With no SOURCES, recursively search the current directory for merged_keypoints.h5.
+    Supply files or directories to limit the search. Progress and diagnostics go to stderr.
 
     Each recording needs its matching TOML and reference-camera TIFF. The TIFF
     can sit beside the HDF5 or in the session's _bground directory. Recordings
@@ -86,18 +90,12 @@ def merge_cli(sources, output, denoise, cable_repair, denoise_pcs, detect_outlie
     """
     from .merge import merge_keypoints
 
-    try:
-        click.echo(merge_keypoints(sources, output, denoise=denoise, cable_repair=cable_repair,
-                                   denoise_pcs=denoise_pcs, detect_outliers=detect_outliers, kinematics=kinematics,
-                                   reconstruction_confidence_factor=reconstruction_confidence_factor,
-                                   kinematics_confidence_threshold=kinematics_confidence_threshold))
-    except (OSError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
+    _run(merge_keypoints, sources or (Path.cwd(),), verbose, False, options)
 
 
 def _run(command, source, verbose, single_precision, options):
     os.environ.setdefault("MPLBACKEND", "Agg")
-    stderr = click.get_text_stream("stderr")
+    stderr = sys.stderr
     handler = logging.StreamHandler(stderr)
     handler.setFormatter(logging.Formatter(
         "%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
