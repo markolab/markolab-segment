@@ -56,7 +56,7 @@ _kpms_slurm_job() {
             model=(exec env -u LD_LIBRARY_PATH JAX_PLATFORMS=cuda markolab-segment-kappa-scan
                    --serial --latent-dim="${@: -1}")
             set -- "${@:1:$(($# - 1))}"
-            train_seconds=${train_seconds:-15} ;;
+            train_seconds=${train_seconds:-0} ;;
         train)
             (( $# >= 3 )) || { echo 'Expected FILE [FILE ...] LATENT_DIM KAPPA' >&2; return 2; }
             slurm=(--constraint "$gpu_constraint" --ngpus 1 --ncpus 4 --wall-time 3:00:00 --memory 45GB)
