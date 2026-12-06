@@ -21,6 +21,10 @@ from pyarrow.parquet import ParquetFile, ParquetWriter, read_schema
 logger = logging.getLogger(__name__)
 
 
+class NoUsableTrainingData(ValueError):
+    """No training sequence survived preprocessing."""
+
+
 class SamplerNaNError(ValueError):
     """A model fit terminated because the sampler produced NaNs."""
 
@@ -244,7 +248,7 @@ def _prepare_recordings(
     vehicle_label=VEHICLE_LABEL, size_factors=None, exclude_subjects=(),
     confidence_template=CONFIDENCE_TEMPLATE, confidence_threshold=CONFIDENCE_THRESHOLD,
     movie_include_tail=False,
-    selected_sessions=None, require_all_landmarks=True,
+    selected_sessions=None, require_all_landmarks=True, clip_frame_counts=None,
 ):
     if fps is not None and (not np.isfinite(fps) or fps <= 0):
         raise ValueError("Provide a finite positive source frame rate.")
@@ -432,10 +436,7 @@ def _prepare_recordings(
         bridged_gaps += np.count_nonzero(steps > 1)
         bounds = np.r_[0, np.flatnonzero(split) + 1, len(times)]
         span = times[-1] - times[0]
-        use_clips = train_seconds is not None and span > 2 * train_seconds
-        if use_clips:
-            clip_centers = times[0] + span * np.array([0.25, 0.75])
-            half_clip = train_seconds / 2
+        clip_centers = times[0] + span * np.array([0.25, 0.75])
 
         for index, (start, stop) in enumerate(zip(bounds[:-1], bounds[1:])):
             segment = slice(start, stop)
@@ -457,26 +458,33 @@ def _prepare_recordings(
                 display_coordinates[key] = display_pose
             if sampled_scores is not None:
                 confidences[key] = sampled_scores
-            if use_clips:
+            # The estimator counts several clip lengths on the same sampled segment.
+            for seconds in (clip_frame_counts if clip_frame_counts is not None else (train_seconds,)):
+                if not seconds or span <= 2 * seconds:
+                    if clip_frame_counts is not None:
+                        clip_frame_counts[seconds] += len(pose)
+                    elif train_seconds is not None:
+                        training[key] = pose
+                    continue
                 for half, center in enumerate(clip_centers):
-                    selected = np.abs(sampled_times - center) < half_clip
+                    selected = np.abs(sampled_times - center) < seconds / 2
                     clip = pose[selected]
                     if len(clip) >= min_segment_frames:
                         if require_all_landmarks and not np.isfinite(clip).all(axis=2).any(axis=0).all():
                             skipped_missing += 1
                             continue
-                        training[f"{key}_clip_{half}"] = clip
-                        if sampled_scores is not None:
-                            confidences[f"{key}_clip_{half}"] = sampled_scores[selected]
-            elif train_seconds is not None:
-                # Keep short recordings intact when they fit within the clip budget.
-                training[key] = pose
+                        if clip_frame_counts is not None:
+                            clip_frame_counts[seconds] += len(clip)
+                        else:
+                            training[f"{key}_clip_{half}"] = clip
+                            if sampled_scores is not None:
+                                confidences[f"{key}_clip_{half}"] = sampled_scores[selected]
 
     if train_seconds is None:
         # format_data replaces dictionary entries when it imputes missing points.
         training = {key: pose for key, (pose, _, _) in segments.items()}
     if not training:
-        raise ValueError("No usable training data. Check warm-up trim, frame rate, stride, and keypoint coverage.")
+        raise NoUsableTrainingData("No usable training data. Check warm-up trim, frame rate, stride, and keypoint coverage.")
     logger.info(
         "Prepared %d segments at %.3g Hz and %s training frames across %d sequences",
         len(segments), fps / stride, f"{sum(map(len, training.values())):,}", len(training),
@@ -491,6 +499,215 @@ def _prepare_recordings(
                     f"{bridged_gaps:,}")
     return (frames[frame_keys].copy(), segments, training, parts, size_normalization,
             confidences, display_coordinates, fps)
+
+
+def _read_recording_counts(source, fps, *, session_key=SESSION_KEY, timestamp_key=TIMESTAMP_KEY,
+                           since=None, start_time_key=START_TIME_KEY, exclude_subjects=(),
+                           subject_key=SUBJECT_KEY, size_normalize=False, **_):
+    """Count rows per recording. Sample timestamps only to estimate the acquisition rate."""
+    if exclude_subjects and not size_normalize:
+        raise ValueError("--exclude-subject requires --size-normalize.")
+    counts, samples = defaultdict(int), {}
+    selected_rows = 0
+    columns = [session_key, timestamp_key]
+    if since is not None:
+        columns.append(start_time_key)
+    if exclude_subjects:
+        columns.append(subject_key)
+
+    def accumulate(key, count, times):
+        counts[key] += count
+        if fps is None and len(times):
+            # Keep a bounded sample even when a recording spans several files.
+            sample = np.concatenate((samples.get(key, ()), times))
+            samples[key] = np.sort(sample)[:256]
+
+    for path in _parquet_paths(source):
+        with ParquetFile(path) as parquet:
+            names = parquet.schema.names
+            missing = set(columns) - set(names)
+            if missing:
+                raise ValueError(f"{path}: missing columns {sorted(missing)}")
+            for index in range(parquet.num_row_groups):
+                group = parquet.metadata.row_group(index)
+                if not group.num_rows:
+                    continue
+                stats = group.column(names.index(session_key)).statistics
+                if (len(columns) == 2 and stats and stats.has_min_max and stats.null_count == 0
+                        and stats.min == stats.max):
+                    # The merge CLI writes one recording per row group.
+                    key = stats.min
+                    times = ()
+                    clock = group.column(names.index(timestamp_key)).statistics
+                    previous = samples.get(key, ())
+                    if fps is None and (len(previous) < 256 or not clock or not clock.has_min_max
+                                        or clock.min < previous[-1]):
+                        batch = next(parquet.iter_batches(batch_size=256, row_groups=[index],
+                                                          columns=[timestamp_key], use_threads=False))
+                        times = batch.column(0).to_numpy(zero_copy_only=False)
+                    if not len(times) or (np.all(np.diff(times) > 0) and
+                                          (not clock or not clock.has_min_max or times[0] == clock.min)):
+                        accumulate(key, group.num_rows, times)
+                        selected_rows += group.num_rows
+                        continue
+                # Mixed recordings, missing statistics or selection filters need a narrow scan.
+                for batch in parquet.iter_batches(batch_size=4096, row_groups=[index],
+                                                  columns=columns, use_threads=False):
+                    rows = batch.to_pandas(use_threads=False)
+                    if since is not None:
+                        rows = rows.loc[rows[start_time_key] >= since]
+                    selected_rows += len(rows)
+                    if exclude_subjects:
+                        rows = rows.loc[~rows[subject_key].astype(str).isin(exclude_subjects)]
+                    for key, times in rows.groupby(session_key, sort=False, observed=True)[timestamp_key]:
+                        accumulate(key, len(times), times.to_numpy())
+    if not counts:
+        raise ValueError("No rows match the recording selection.")
+    if fps is None:
+        fps = _infer_source_fps(((key, pd.Series(times)) for key, times in samples.items()), (), 0)
+    return selected_rows, counts.values(), fps
+
+
+def _coverage_windows(counts, fps, skip_start_seconds):
+    """Find a common clip length per recording half for each pooled coverage target."""
+    trimmed = np.maximum(0, np.asarray(list(counts)) - round((skip_start_seconds or 0) * fps))
+    half_durations = np.sort(trimmed[trimmed > 0] / (2 * fps))
+    if not len(half_durations):
+        raise NoUsableTrainingData("No recording time remains after the estimated warm-up trim.")
+    windows = []
+    for percent in (25, 50, 75):
+        budget = half_durations.sum() * percent / 100
+        for index, duration in enumerate(half_durations):
+            seconds = budget / (len(half_durations) - index)
+            if seconds <= duration:
+                windows.append((f"{percent}%", float(f"{seconds:.8g}")))
+                break
+            budget -= duration  # This short recording contributes its entire duration.
+    return [*windows, ("100%", 0)]
+
+
+def _estimate_frame_counts(counts, fps, stride, windows, *, skip_start_seconds=DEFAULT_SKIP_START_SECONDS,
+                           min_segment_frames=MIN_SEGMENT_FRAMES, **_):
+    fit_counts = dict.fromkeys(windows, 0)
+    segment_lengths = []
+    for count in counts:
+        remaining = max(0, count - round((skip_start_seconds or 0) * fps))
+        full_length = (remaining + stride - 1) // stride
+        if full_length < min_segment_frames:
+            continue
+        segment_lengths.append(full_length)
+        for seconds in fit_counts:
+            if seconds and remaining - 1 > 2 * seconds * fps:
+                per_clip = round(seconds * fps / stride)
+                if per_clip >= min_segment_frames:
+                    fit_counts[seconds] += 2 * per_clip
+            else:
+                fit_counts[seconds] += full_length
+    return fit_counts, segment_lengths
+
+
+def _exact_frame_counts(source, fps, stride, windows, options):
+    fit_counts = dict.fromkeys(windows, 0)
+    frame_keys, segments, _, _, _, _, _, fps = _prepare_recordings(
+        source, fps=fps, stride=stride, clip_frame_counts=fit_counts, **options,
+    )
+    return len(frame_keys), fit_counts, [len(pose) for pose, _, _ in segments.values()], fps
+
+
+def _reference_bytes_per_frame(reference):
+    frames, gib = reference
+    if frames <= 0 or not np.isfinite(gib) or gib <= 0:
+        raise ValueError("Reference frames and peak GiB must be finite and positive.")
+    return gib * 2**30 / frames
+
+
+def estimate_fit_size(source, *, fps=None, stride=tuple(range(1, 6)), latent_dim=tuple(range(4, 11)),
+                      train_seconds=None, reference_peak=None, reference_apply_peak=None, reference_latent_dim=6,
+                      apply_batch_size=APPLY_BATCH_SIZE, exact=False, **recording_options):
+    """Compare SLDS workloads across strides and latent dimensions."""
+    if fps is not None and (not np.isfinite(fps) or fps <= 0):
+        raise ValueError("Provide a finite positive source frame rate.")
+    if apply_batch_size < 1 or reference_latent_dim < 1:
+        raise ValueError("Application batch size and reference latent dimension must be positive.")
+    strides = sorted({stride} if isinstance(stride, int) else set(stride))
+    dims = sorted({latent_dim} if isinstance(latent_dim, int) else set(latent_dim))
+    if not strides or not dims or min(*strides, *dims) < 1:
+        raise ValueError("Provide positive strides and latent dimensions.")
+
+    # Upstream FAQ: 0.5 decimal GB fixed plus 500 bytes/frame at D=4 with 100 states.
+    fit_fixed, fit_rate, fit_dim = 0.5e9, 500., 4
+    if reference_peak is not None:
+        fit_fixed, fit_rate, fit_dim = 0., _reference_bytes_per_frame(reference_peak), reference_latent_dim
+    apply_rate = _reference_bytes_per_frame(reference_apply_peak) if reference_apply_peak is not None else None
+    source = _parquet_paths(source)
+    source_rows = None
+    if not exact or train_seconds is None:
+        source_rows, counts, preview_fps = _read_recording_counts(source, fps, **recording_options)
+    if train_seconds is None:
+        skip_start = recording_options.get("skip_start_seconds", DEFAULT_SKIP_START_SECONDS)
+        windows = _coverage_windows(counts, preview_fps, skip_start)
+    else:
+        if not np.isfinite(train_seconds) or train_seconds < 0:
+            raise ValueError("Training seconds must be finite and nonnegative.")
+        windows = [("100%" if train_seconds == 0 else "custom", train_seconds)]
+    seconds_values = [seconds for _, seconds in windows]
+
+    report = ["Projected peak VRAM (GiB) by latent dimension",
+              "Stride  Model Hz   Stage           Peak set" + "".join(f"{'D' + str(d):>9}" for d in dims) +
+              "   Total frames   Target   --train-seconds"]
+    for step in strides:
+        if exact:
+            try:
+                source_rows, fit_counts, lengths, fps = _exact_frame_counts(
+                    source, fps, step, seconds_values, recording_options,
+                )
+            except NoUsableTrainingData:
+                report.append(f"{step:>6}  No usable training frames at this stride.")
+                continue
+        else:
+            fps = preview_fps
+            fit_counts, lengths = _estimate_frame_counts(counts, fps, step, seconds_values, **recording_options)
+        lengths.sort()
+        largest_batch = max((sum(lengths[i:i + apply_batch_size]) for i in range(0, len(lengths), apply_batch_size)),
+                            default=0)
+        rows = [("Fit", fit_counts[sec], fit_counts[sec], fit_fixed, fit_rate, fit_dim, target, f"{sec:.8g}")
+                for target, sec in windows]
+        rows.append(("Apply batch", largest_batch, sum(lengths), 0., apply_rate, reference_latent_dim, "--", "--"))
+        for stage, frames, total, fixed, rate, base_dim, target, seconds_text in rows:
+            values = [f"{(fixed + rate * frames * d / base_dim) / 2**30:.3f}" if rate is not None and frames else "--"
+                      for d in dims]
+            report.append(f"{step:>6}  {fps / step:>8.3f}   {stage:<12} {frames:>10,}" +
+                          "".join(f"{v:>9}" for v in values) +
+                          f"   {total:>12,}   {target:>6}   {seconds_text:>15}")
+
+    if source_rows is not None:
+        report.insert(0, f"{source_rows:,} selected source rows.")
+    if train_seconds is None:
+        report.append("Targets are shares of pooled recording time after warm-up. Seconds apply to each half "
+                      "of each recording; 0 uses all usable frames.")
+    report.append(f"Peak set counts frames used together: all fit frames or the largest unpadded labeling batch "
+                  f"(--apply-batch-size {apply_batch_size}).")
+    report.append("Frame counts use full preprocessing." if exact else
+                  "Frame counts are estimated before gap and keypoint checks.")
+    report.append(f"Fit reference: {reference_peak[1]:g} GiB at {reference_peak[0]:,} frames, D={fit_dim}."
+                  if reference_peak else "Fit reference: upstream 4-D, 100-state benchmark.")
+    report.append(f"Apply reference: {reference_apply_peak[1]:g} GiB at {reference_apply_peak[0]:,} batch frames, "
+                  f"D={reference_latent_dim}." if reference_apply_peak else
+                  "Supply --reference-apply-peak BATCH_FRAMES GIB for inference GiB.")
+    report.append("Planning assumption: the per-frame cost scales linearly with latent dimension. "
+                  "Measured peaks are scaled proportionally to frames. Padding, precision and sampler affect peaks.")
+    return "\n".join(report)
+
+
+def _log_gpu_peak(data, frames, stage, reference_flag=None):
+    """Report JAX's process-wide high-water mark on backends that expose it."""
+    for device in getattr(data.get("Y"), "devices", lambda: ())():
+        if device.platform == "gpu":
+            peak = (device.memory_stats() or {}).get("peak_bytes_in_use")
+            if peak:
+                logger.info("Process peak JAX allocation on %s through %s: %.3f GiB", device, stage, peak / 2**30)
+                if reference_flag:
+                    logger.info("For a comparable run use %s %d %.3f", reference_flag, frames, peak / 2**30)
 
 
 def _save_pca_scree(pca, project):
@@ -1007,7 +1224,7 @@ def _save_fit_metrics(kpms, project, model, data, iteration, fps, metrics, *, mo
 def _label_frames(
     kpms, model, segments, config, n_frames, stride, apply_iters, parallel, verbose,
     *, apply_batch_size=APPLY_BATCH_SIZE, syllable_movies=False, ar_only=False, confidences=None,
-    display_coordinates=None,
+    display_coordinates=None, checkpoint_labeling=False,
 ):
     from jax_moseq.utils import get_durations
 
@@ -1019,10 +1236,12 @@ def _label_frames(
         apply_iters = 1
     # Group similar lengths to limit padding within a batch.
     keys = sorted(segments, key=lambda key: len(segments[key][0]))
+    largest_batch = 0
     logger.info("Applying model to %d segments in batches of up to %d (%d iterations each)",
                 len(keys), apply_batch_size, apply_iters)
     for start in range(0, len(keys), apply_batch_size):
         batch = keys[start:start + apply_batch_size]
+        largest_batch = max(largest_batch, sum(len(segments[key][0]) for key in batch))
         coordinates = {key: segments[key][0] for key in batch}
         scores = {key: confidences[key] for key in batch} if confidences else None
         data, metadata = kpms.format_data(coordinates, confidences=scores, **config)
@@ -1054,6 +1273,9 @@ def _label_frames(
                 movie_results[key] = {
                     field: np.asarray(results[key][field]) for field in ("syllable", "centroid", "heading")
                 }
+    if keys:
+        _log_gpu_peak(data, largest_batch, "hard-label inference",
+                      "--reference-apply-peak" if checkpoint_labeling else None)
     labels[labels == -1] = pd.NA
     return labels, np.concatenate(durations), movie_coordinates, movie_results
 
@@ -1685,6 +1907,7 @@ def fit_syllables(
             save_every=save_every,
         )
         full_iters = 0 if ar_only else fit_iters
+        _log_gpu_peak(data, training_frames, "fitting", "--reference-peak")
         iteration = ar_iters + full_iters
         since = recording_options.get("since")
         _save_fit_metrics(kpms, project, model, data, iteration, model_fps, {
@@ -1756,7 +1979,7 @@ def fit_syllables(
             kpms, model, segments, config, len(sidecar), stride, apply_iters, apply_parallel, verbose,
             apply_batch_size=apply_batch_size, syllable_movies=syllable_movies, ar_only=ar_only,
             confidences=confidences,
-            display_coordinates=display_coordinates,
+            display_coordinates=display_coordinates, checkpoint_labeling=apply_checkpoint is not None,
         )
         labels, frequencies, order = _reindex_syllables(
             labels, movie_results, model["params"]["pi"].shape[0], order=order,
@@ -1871,6 +2094,7 @@ def scan_kappa(
             model_name=f"{prefix}-{kappa}", save_every=5,
             seed=seed,
         )
+    _log_gpu_peak(data, training_frames, "fitting", "--reference-peak")
     figure, median_frames = kpms.plot_kappa_scan(kappas, project, prefix)
     durations = np.asarray(median_frames) / model_fps
     summary = pd.DataFrame({

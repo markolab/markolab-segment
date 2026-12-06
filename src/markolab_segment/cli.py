@@ -43,6 +43,7 @@ from .kpmoseq import (
     VEHICLE_LABEL,
     calibrate_noise,
     check_pca,
+    estimate_fit_size,
     fit_syllables,
     jax_precision,
     scan_kappa,
@@ -170,10 +171,29 @@ def _data_options(command):
     return command
 
 
+def _sampling_options(command):
+    """Parquet inputs and preprocessing shared by estimation and fitting."""
+    options = (
+        click.argument("sources", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False, path_type=Path)),
+        click.option("--gap-factor", type=click.FloatRange(min=1), default=GAP_FACTOR,
+                     help="When --interpolate-gap-frames is 0, split gaps longer than this many source frame intervals."),
+        click.option("--interpolate-gap-frames", type=click.IntRange(min=0),
+                     default=DEFAULT_INTERPOLATE_GAP_FRAMES,
+                     help="Bridge up to this many missing source frames and split longer gaps. "
+                          "Use 0 to apply --gap-factor. Checkpoint labeling reuses the saved setting."),
+        click.option("--min-segment-frames", type=click.IntRange(min=5), default=MIN_SEGMENT_FRAMES,
+                     help="Minimum sampled frames per segment or training clip."),
+    )
+    for option in reversed(options):
+        command = option(command)
+    return _data_options(command)
+
+
 def _recording_options(command):
     """Add model options alongside the shared recording options."""
     options = (
-        click.argument("sources", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False, path_type=Path)),
+        click.option("--stride", type=click.IntRange(min=1), default=DEFAULT_STRIDE,
+                     help="Use every Nth frame for the model."),
         click.option("--runs-dir", type=click.Path(file_okay=False, path_type=Path),
                      help="Parent folder for timestamped runs. Defaults to the directory containing the first input Parquet."),
         click.option("--anterior", "--anterior-keypoint", multiple=True, default=ANTERIOR,
@@ -189,16 +209,6 @@ def _recording_options(command):
         click.option("--added-noise-level", type=click.FloatRange(min=0), default=ADDED_NOISE_LEVEL,
                      help="Uniform coordinate-noise half-width in coordinate units (mm here). "
                           "Use 0 to disable. Checkpoint labeling reuses the saved value."),
-        click.option("--stride", type=click.IntRange(min=1), default=DEFAULT_STRIDE,
-                     help="Use every Nth frame for the model."),
-        click.option("--gap-factor", type=click.FloatRange(min=1), default=GAP_FACTOR,
-                     help="When --interpolate-gap-frames is 0, split gaps longer than this many source frame intervals."),
-        click.option("--interpolate-gap-frames", type=click.IntRange(min=0),
-                     default=DEFAULT_INTERPOLATE_GAP_FRAMES,
-                     help="Bridge up to this many missing source frames and split longer gaps. "
-                          "Use 0 to apply --gap-factor. Checkpoint labeling reuses the saved setting."),
-        click.option("--min-segment-frames", type=click.IntRange(min=5), default=MIN_SEGMENT_FRAMES,
-                     help="Minimum sampled frames per segment or training clip."),
         click.option("--latent-dim", type=click.IntRange(min=1), default=6,
                      help="Number of latent pose dimensions."),
         click.option("--nan-warning-threshold", type=click.FloatRange(min=0, max=1),
@@ -209,7 +219,33 @@ def _recording_options(command):
     )
     for option in reversed(options):
         command = option(command)
-    return _data_options(command)
+    return _sampling_options(command)
+
+
+@click.command(context_settings={"show_default": True})
+@_sampling_options
+@_inferred_fps
+@click.option("--stride", type=click.IntRange(min=1), multiple=True, default=tuple(range(1, 6)),
+              help="Stride to estimate. Repeat to select several.")
+@click.option("--latent-dim", type=click.IntRange(min=1), multiple=True, default=tuple(range(4, 11)),
+              help="Latent dimension to estimate. Repeat to select several.")
+@click.option("--reference-latent-dim", type=click.IntRange(min=1), default=6,
+              help="Latent dimension used for the supplied GPU peak measurements.")
+@click.option("--train-seconds", type=click.FloatRange(min=0),
+              help="Estimate one clip length per recording half. By default, compare 25%, 50%, 75%, "
+                   "and 100% of pooled recording time after warm-up. Use 0 for all usable frames.")
+@click.option("--reference-peak", type=(click.IntRange(min=1), click.FloatRange(min=0, min_open=True)),
+              metavar="FRAMES GIB", help="Use the training frames and peak GPU GiB of a comparable fit.")
+@click.option("--apply-batch-size", type=click.IntRange(min=1), default=APPLY_BATCH_SIZE,
+              help="Number of segments labeled together. Use 8 to match the Slurm training wrapper.")
+@click.option("--reference-apply-peak", type=(click.IntRange(min=1), click.FloatRange(min=0, min_open=True)),
+              metavar="BATCH_FRAMES GIB", help="Largest unpadded batch and peak GPU GiB from a comparable "
+              "hard-label inference run in a fresh process.")
+@click.option("--exact", is_flag=True,
+              help="Load keypoints and run full CPU preprocessing for an exact frame count. Uses more RAM.")
+def estimate_cli(sources, verbose, **options):
+    """Estimate SLDS training and hard-label inference workloads from Parquet metadata on a login node."""
+    _run(estimate_fit_size, sources, verbose, False, options)
 
 
 def _sampler_options(command):

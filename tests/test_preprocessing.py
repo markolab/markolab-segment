@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 from markolab_segment import kpmoseq as km
-from markolab_segment.cli import cli, pca_cli, scan_cli
+from markolab_segment.cli import cli, estimate_cli, pca_cli, scan_cli
 
 
 class StopAfterPreparation(Exception):
@@ -87,6 +87,77 @@ class PreprocessingTests(unittest.TestCase):
             self.assertEqual(prepare.call_args.args[0], paths)
             self.assertEqual((prepare.call_args.kwargs["fps"], prepare.call_args.kwargs["stride"]), (90, 3))
             self.assertNotIn("sources", prepare.call_args.kwargs)
+
+    def test_estimate_only_counts_sampled_frames_without_starting_jax(self):
+        frames = pd.DataFrame({"session_uuid": "mouse", "timestamp": np.arange(150) / 50,
+                               "nose_x_mm": 1., "nose_y_mm": 2., "nose_z_mm": 3., "nose_confidence": .9})
+        frames.to_parquet(self.source)
+        with patch.dict("sys.modules", {"keypoint_moseq": None, "jax": None}):
+            result = CliRunner().invoke(estimate_cli, ["--bodypart=nose", "--stride=2", "--reference-peak",
+                                                      "100", "2", str(self.source)])
+            self.assertEqual(result.exit_code, 0, (result.output, result.exception))
+            self.assertIn("150 selected source rows", result.output)
+            self.assertRegex(result.output, r"(?m)^\s*2\s+25.000\s+Fit\s+50\s")
+            self.assertIn("1.000", result.output)
+            exact = CliRunner().invoke(estimate_cli, ["--exact", "--bodypart=nose", "--stride=2", str(self.source)])
+            self.assertEqual(exact.exit_code, 0, (exact.output, exact.exception))
+            self.assertRegex(exact.output, r"(?m)^\s*2\s+25.000\s+Fit\s+50\s")
+        self.assertEqual(list(self.project.iterdir()), [self.source])
+
+    def test_login_estimate_reads_only_footer_with_explicit_rate(self):
+        pd.DataFrame({"session_uuid": "a", "timestamp": np.arange(1000) / 50}).to_parquet(self.source)
+        with km.ParquetFile(self.source) as parquet, patch.object(km, "ParquetFile") as factory:
+            reader = Mock(wraps=parquet)
+            reader.schema, reader.metadata, reader.num_row_groups = parquet.schema, parquet.metadata, parquet.num_row_groups
+            factory.return_value.__enter__.return_value = reader
+            result = km.estimate_fit_size(self.source, fps=50)
+            self.assertRegex(result, r"(?m)^\s*2\s+25.000\s+Fit\s+475\s")
+            self.assertEqual(len([line for line in result.splitlines() if "Apply batch" in line]), 5)
+            self.assertEqual([v for v in result.splitlines()[2].split() if v.startswith("D")],
+                             [f"D{d}" for d in range(4, 11)])
+            factory.assert_called_once_with(self.source)
+            reader.iter_batches.assert_not_called()
+
+    def test_login_estimate_mixed_sessions_and_split_recording(self):
+        frames = pd.DataFrame({"session_uuid": np.tile(["a", "b"], 600),
+                               "timestamp": np.repeat(np.arange(600) / 50, 2),
+                               "subject": np.tile(["one", "two"], 600)})
+        other = self.project / "other.parquet"
+        even = (np.arange(len(frames)) // 2) % 2 == 0
+        frames[even].to_parquet(self.source)
+        frames[~even].to_parquet(other)
+        result = km.estimate_fit_size([self.source, other], size_normalize=True, exclude_subjects=("two",),
+                                      train_seconds=2, stride=2)
+        self.assertIn("1,200 selected source rows", result)
+        self.assertRegex(result, r"(?m)^\s*2\s+25.000\s+Fit\s+100\s")
+
+    def test_inference_estimate_uses_largest_sorted_batch_including_partial_batch(self):
+        frames = pd.concat([pd.DataFrame({"session_uuid": str(n), "timestamp": np.arange(n) / 50,
+                                          "nose_x_mm": 1., "nose_y_mm": 2., "nose_z_mm": 3., "nose_confidence": .9})
+                            for n in (200, 220, 300)])
+        frames.to_parquet(self.source)
+        for exact in (False, True):
+            with self.subTest(exact=exact):
+                report = km.estimate_fit_size(self.source, fps=50, stride=2, bodyparts=["nose"],
+                                              train_seconds=.5, skip_start_seconds=0, apply_batch_size=2,
+                                              exact=exact, reference_apply_peak=(105, 2))
+                self.assertRegex(report, r"Apply batch\s+210\s+2.667\s+3.333\s+4.000")
+
+    def test_estimated_clip_seconds_can_be_reused_by_training(self):
+        frames = pd.concat([pd.DataFrame({"session_uuid": str(n), "timestamp": np.arange(n) / 50,
+                                          "nose_x_mm": 1., "nose_y_mm": 2., "nose_z_mm": 3., "nose_confidence": .9})
+                            for n in (200, 600)])
+        frames.to_parquet(self.source)
+        options = dict(fps=50, stride=2, bodyparts=["nose"], skip_start_seconds=0)
+        with patch.object(km, "_prepare_recordings", wraps=km._prepare_recordings) as prepare:
+            report = km.estimate_fit_size(self.source, latent_dim=6, exact=True, **options)
+            self.assertEqual(prepare.call_count, 1)
+        rows = [line.split() for line in report.splitlines() if " Fit " in line]
+        self.assertEqual([(row[-2], row[-1]) for row in rows],
+                         [("25%", "1"), ("50%", "2"), ("75%", "4"), ("100%", "0")])
+        for row in rows:
+            _, _, training, *_ = km._prepare_recordings(self.source, train_seconds=float(row[-1]), **options)
+            self.assertEqual(int(row[3]), sum(map(len, training.values())))
 
     def test_training_uses_parquet_rate_or_cli_override(self):
         frames = pd.DataFrame({"session_uuid": "mouse", "timestamp": np.arange(150) / 50,
