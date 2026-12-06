@@ -69,8 +69,9 @@ logger = logging.getLogger(__package__)
               help="Include confidence-masked posture, centroid speeds, body and path turning, and turning coverage.")
 @click.option("--kinematics-confidence-threshold", type=click.FloatRange(min=0), default=CONFIDENCE_THRESHOLD,
               show_default=True, help="Minimum output confidence for each landmark contributing to a measure.")
-@click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path),
-              help="New frame-level Parquet file for markolab-segment-train-kpms.")
+@click.option("-o", "--output", default="_kpms/kinematics_dataframe.parqet", show_default=True,
+              type=click.Path(dir_okay=False, path_type=Path),
+              help="New frame-level Parquet file for markolab-segment-train-kpms, relative to the working directory.")
 def merge_cli(sources, output, denoise, cable_repair, denoise_pcs, detect_outliers, reconstruction_confidence_factor,
               kinematics, kinematics_confidence_threshold):
     """Merge 3D keypoint HDF5 files, or search directories for merged_keypoints.h5.

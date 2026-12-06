@@ -59,6 +59,19 @@ class MergeTests(unittest.TestCase):
     def merge(self, *sources):
         return CliRunner().invoke(merge_cli, [*map(str, sources), "-o", str(self.output)])
 
+    def test_default_output_in_working_directory(self):
+        source = self.recording("a", ["ear", "hip"])
+        runner = CliRunner()
+        output = Path("_kpms/kinematics_dataframe.parqet")
+        for directory_exists in (False, True):
+            with self.subTest(directory_exists=directory_exists), runner.isolated_filesystem():
+                if directory_exists:
+                    output.parent.mkdir()
+                result = runner.invoke(merge_cli, [str(source)])
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(result.output.strip(), str(output))
+                self.assertEqual(pq.ParquetFile(output).metadata.num_rows, 12)
+
     def test_merge_uses_each_recordings_mapping_clock_and_floor(self):
         source = self.recording("a", ["ear", "hip"])
         self.recording("b", ["hip", "ear"], embedded=False)
