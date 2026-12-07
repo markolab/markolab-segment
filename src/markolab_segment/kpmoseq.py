@@ -107,10 +107,10 @@ def jax_precision(single_precision):
         config.update("jax_enable_x64", previous)
 
 
-def _create_run_directory(default_root, runs_dir):
+def _create_run_directory(default_root, runs_dir, suffix=""):
     root = Path(runs_dir) if runs_dir is not None else default_root
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    project = root / f"{timestamp}-{uuid4()}"
+    project = root / f"{timestamp}-{uuid4()}{suffix}"
     project.mkdir(parents=True)
     logger.info("Saving Keypoint-MoSeq run artifacts to %s", project)
     return project
@@ -840,7 +840,7 @@ def check_pca(
     del frame_keys, segments
     import keypoint_moseq as kpms
 
-    project = _create_run_directory(sources[0].parent, runs_dir)
+    project = _create_run_directory(sources[0].parent, runs_dir, suffix="_pca")
     _save_preprocessing(project, normalization, fps=fps, stride=stride, sources=sources,
                         train_seconds=train_seconds, **recording_options)
     _prepare_model(kpms, project, training, parts, anterior, posterior, fps / stride,
@@ -1888,7 +1888,7 @@ def fit_syllables(
             logger.debug("Defaulted kappa to %d sampled training frames", kappa)
         if output is not None:
             output.parent.mkdir(parents=True, exist_ok=True)
-        project = _create_run_directory(sources[0].parent, runs_dir)
+        project = _create_run_directory(sources[0].parent, runs_dir, suffix="_model_fit")
         _save_preprocessing(project, normalization, fps=fps, stride=stride, sources=sources, session_key=session_key,
                             timestamp_key=timestamp_key, **recording_options)
         if output is None:
@@ -2075,7 +2075,7 @@ def scan_kappa(
     logger.info("Scan timing: %.6g Hz source, stride %d, %.6g model frames/s", fps, stride, model_fps)
     parallel = False if serial else None
     prefix = "kappa"
-    project = _create_run_directory(sources[0].parent, runs_dir)
+    project = _create_run_directory(sources[0].parent, runs_dir, suffix="_kappa_scan")
     _save_preprocessing(project, normalization, fps=fps, stride=stride, sources=sources,
                         train_seconds=train_seconds, **recording_options)
     config, data, metadata, pca = _prepare_model(

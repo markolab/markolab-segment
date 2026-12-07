@@ -55,7 +55,7 @@ class PreprocessingTests(unittest.TestCase):
         with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
             km, "_prepare_recordings", return_value=prepared,
         ), patch.object(km, "_prepare_model", side_effect=StopAfterPreparation) as model:
-            for command in (pca_cli, cli, scan_cli):
+            for command, suffix in ((pca_cli, "_pca"), (cli, "_model_fit"), (scan_cli, "_kappa_scan")):
                 for root in (None, self.project / "custom"):
                     with self.subTest(command=command.name, runs_dir=root):
                         options = ["--output", str(labels)] if command is cli else []
@@ -65,6 +65,7 @@ class PreprocessingTests(unittest.TestCase):
                             CliRunner().invoke(command, [*options, *inputs], catch_exceptions=False)
                         run = model.call_args.args[1]
                         self.assertEqual(run.parent, root or other.parent)
+                        self.assertTrue(run.name.endswith(suffix), run.name)
                         recipe = json.loads((run / "preprocessing.json").read_text())
                         self.assertEqual(recipe["sources"], [str(Path(path).resolve()) for path in inputs])
                         self.assertEqual(recipe["interpolate_gap_frames"], 5)
