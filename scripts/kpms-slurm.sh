@@ -1,7 +1,9 @@
 # Source this file from ~/.bash_profile. Each function prints an sbatch command.
 # make_kpmoseq_pca        [--train-seconds N] [--stride N] FILE [FILE ...]
 # make_kpmoseq_kappa_scan [--train-seconds N] [--stride N] FILE [FILE ...] LATENT_DIM
-# make_kpmoseq_train      [--train-seconds N] [--stride N] FILE [FILE ...] LATENT_DIM KAPPA
+# make_kpmoseq_train      [OPTIONS] FILE [FILE ...] LATENT_DIM KAPPA
+# Training also accepts --error-slope, --error-intercept, --runs-dir, --num-models,
+# --fit-iters and --no-posterior-average.
 
 make_kpmoseq_pca()        { _kpms_slurm_job pca "$@"; }
 make_kpmoseq_kappa_scan() { _kpms_slurm_job kappa_scan "$@"; }
@@ -13,33 +15,34 @@ _kpms_slurm_job() {
     local stride=1 train_seconds=0 flag value cmd
     local env_name=depth-keys-blackwell
     local gpu_constraint='H200|H100|A100-80GB|gpu-rtxpro-blackwell'
-    local -a positional=() model slurm
+    local -a positional=() model slurm fit_options=()
 
     while (( $# )); do
-        case "$1" in
-            --train-seconds|--stride)
-                flag=$1
-                value=${2-}
-                if [[ -z $value || $value == --* ]]; then
-                    echo "$flag requires a value" >&2
-                    return 2
-                fi
-                shift 2 ;;
-            --train-seconds=|--stride=)
-                echo "${1%%=*} requires a value" >&2; return 2 ;;
-            --train-seconds=*|--stride=*)
-                flag=${1%%=*}
-                value=${1#*=}
-                shift ;;
+        flag=${1%%=*}
+        case "$flag" in
+            --train-seconds|--stride) ;;
+            --error-slope|--error-intercept|--runs-dir|--num-models|--fit-iters)
+                [[ $task == train ]] || { echo "$flag requires the train wrapper" >&2; return 2; } ;;
+            --no-posterior-average)
+                [[ $task == train && $1 == "$flag" ]] || { echo "Invalid option: $1" >&2; return 2; }
+                fit_options+=("$flag"); shift; continue ;;
             --) shift; positional+=("$@"); break ;;
             -*) echo "Unknown option: $1" >&2; return 2 ;;
             *) positional+=("$1"); shift; continue ;;
         esac
-        if [[ $flag == --stride ]]; then
-            stride=$value
+        if [[ $1 == *=* ]]; then
+            value=${1#*=}
         else
-            train_seconds=$value
+            shift
+            value=${1-}
         fi
+        [[ -n $value && $value != --* ]] || { echo "$flag requires a value" >&2; return 2; }
+        shift
+        case "$flag" in
+            --stride) stride=$value ;;
+            --train-seconds) train_seconds=$value ;;
+            *) fit_options+=("$flag=$value") ;;
+        esac
     done
     set -- "${positional[@]}"
 
@@ -64,7 +67,7 @@ _kpms_slurm_job() {
     esac
 
     model+=(--skip-start-seconds=1 --interpolate-gap-frames=5
-            --train-seconds="$train_seconds" --stride="$stride" -- "$@")
+            --train-seconds="$train_seconds" --stride="$stride" "${fit_options[@]}" -- "$@")
     # Quote each job argument, then escape it for create-slurm's double-quoted --wrap.
     cmd=$(python3 -c 'import shlex, sys; print(shlex.join(sys.argv[1:]))' "${model[@]}") || return
     cmd=$(printf '%s' "$cmd" | sed 's/[\\$"`]/\\&/g') || return
