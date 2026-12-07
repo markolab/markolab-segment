@@ -73,6 +73,7 @@ DEFAULT_SKELETON = (
     ("tail_middle", "tail_tip"),
 )
 DEFAULT_STRIDE = 1
+DEFAULT_NUM_MODELS = 5
 DEFAULT_INTERPOLATE_GAP_FRAMES = 5
 DEFAULT_SKIP_START_SECONDS = 1
 MIN_SEGMENT_FRAMES = 10
@@ -1128,7 +1129,7 @@ def _fit_model(
     return model
 
 
-def _fit_models(kpms, project, config, data, metadata, pca, *, num_models=1, seed=0, **options):
+def _fit_models(kpms, project, config, data, metadata, pca, *, num_models=DEFAULT_NUM_MODELS, seed=0, **options):
     """Fit seeds on identical data/PCA, then select one completed model by EML."""
     if num_models < 1 or not 0 <= seed <= seed + num_models - 1 < 2**32:
         raise ValueError("Provide a positive model count and seeds between 0 and 2**32 - 1.")
@@ -1738,13 +1739,15 @@ def fit_syllables(
     syllable_movies=False, syllable_movie_grid=SYLLABLE_MOVIE_GRID, movie_include_tail=False,
     nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False,
     error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT,
-    added_noise_level=ADDED_NOISE_LEVEL, num_models=1, seed=0, save_every=100,
-    posterior_average=False, posterior_only=False, posterior_output=None, resume_posterior_from=None,
+    added_noise_level=ADDED_NOISE_LEVEL, num_models=None, seed=0, save_every=100,
+    posterior_average=True, posterior_only=False, posterior_output=None, resume_posterior_from=None,
     posterior_burn_in=200, posterior_samples=100, posterior_steps_per_sample=10,
     consensus_movies=None, consensus_movie_dir=None,
     **recording_options,
 ):
     """Fit syllables across the input Parquets and write one label table on their combined frame grid."""
+    if num_models is None:
+        num_models = DEFAULT_NUM_MODELS if apply_checkpoint is None else 1
     sources = _parquet_paths(source)
     source_paths = [str(path.resolve()) for path in sources]
     default_output = output is None

@@ -19,6 +19,7 @@ from .kpmoseq import (
     CONFIDENCE_THRESHOLD,
     COORDINATE_TEMPLATE,
     DEFAULT_INTERPOLATE_GAP_FRAMES,
+    DEFAULT_NUM_MODELS,
     DEFAULT_SKIP_START_SECONDS,
     DEFAULT_STRIDE,
     ERROR_INTERCEPT,
@@ -266,8 +267,8 @@ def _sampler_options(command):
 @_sampler_options
 @click.option("--train-seconds", type=click.FloatRange(min=0),
               help="Training clip length per recording half. Defaults to all usable frames.")
-@click.option("--num-models", type=click.IntRange(min=1), default=1,
-              help="Fit this many independent models and use EML to select one before labeling.")
+@click.option("--num-models", type=click.IntRange(min=1), default=DEFAULT_NUM_MODELS,
+              help="For new runs, fit independent seeds and select one model by EML. Use 1 for a single fit.")
 @click.option("--save-every", type=click.IntRange(min=0), default=100,
               help="Save training checkpoints every N iterations for convergence plots. "
                    "Use 0 to keep only each stage's final checkpoint.")
@@ -288,9 +289,9 @@ def _sampler_options(command):
               help="Set message passing for labeling only. By default, follows --serial.")
 @click.option("--apply-checkpoint", type=click.Path(exists=True, file_okay=False, path_type=Path),
               help="Label the original Parquet files in their original order using a completed fit.")
-@click.option("--posterior-average", is_flag=True,
-              help="Add consensus_syllable to the label Parquet, save framewise probabilities, "
-                   "and render separate hard-label and consensus movie sets.")
+@click.option("--posterior-average/--no-posterior-average", default=True,
+              help="Average posterior samples from the selected model, add consensus_syllable to the label "
+                   "Parquet and save framewise probabilities.")
 @click.option("--posterior-only", is_flag=True,
               help="With --apply-checkpoint, save probabilities, consensus calls and consensus movies "
                    "for a completed fit. Existing hard labels and movies are preserved.")
@@ -325,9 +326,9 @@ def cli(sources, verbose, single_precision, **options):
     """Fit a shared Keypoint-MoSeq model across the input Parquet files and write frame-level syllables."""
     if options["apply_checkpoint"]:
         context = click.get_current_context()
-        for option in ("interpolate_gap_frames", "skip_start_seconds"):
+        for option in ("interpolate_gap_frames", "skip_start_seconds", "num_models"):
             if context.get_parameter_source(option) == click.core.ParameterSource.DEFAULT:
-                options.pop(option)  # Recover the original setting from the checkpoint.
+                options.pop(option)  # Reuse the checkpoint's preprocessing and selected model.
     _run(fit_syllables, sources, verbose, single_precision, options)
 
 

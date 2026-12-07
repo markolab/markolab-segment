@@ -83,7 +83,7 @@ class ConsensusMovieTests(unittest.TestCase):
                 [0, 1, 2], model_name="model-7", iteration=550, output_dir=self.project / "consensus",
             )
 
-    def test_cli_posterior_average_with_syllable_movies_exports_both_calls_and_movie_sets(self):
+    def test_cli_defaults_export_both_calls_and_movie_sets_from_selected_checkpoint(self):
         source = self.project / "input.parquet"
         self.frames.to_parquet(source, index=False)
         output = self.project / "applied.parquet"
@@ -111,7 +111,7 @@ class ConsensusMovieTests(unittest.TestCase):
                 patch.object(km, "_label_frames", return_value=(hard, [6], poses, results)) as label, \
                 patch.object(km, "_save_syllable_quality"):
             result = CliRunner().invoke(cli, [
-                "--posterior-average", "--syllable-movies", "--apply-checkpoint", str(self.project),
+                "--apply-checkpoint", str(self.project),
                 "--output", str(output), "--syllable-key", "hard_call", "--session-key", "recording",
                 "--timestamp-key", "seconds", "--fps", "10", "--stride", "2", str(source),
             ])

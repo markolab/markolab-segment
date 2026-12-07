@@ -47,7 +47,7 @@ class ModelSelectionTests(unittest.TestCase):
 
     def test_single_model_keeps_existing_path_and_skips_eml(self):
         with patch.object(km, "_fit_model", return_value=self.selected) as fit:
-            result = self.fit(seed=3)
+            result = self.fit(num_models=1, seed=3)
         self.assertEqual(result, (self.selected, "model", 3))
         self.assertEqual(fit.call_args.kwargs["seed"], 3)
         self.kpms.expected_marginal_likelihoods.assert_not_called()
@@ -92,6 +92,14 @@ class ModelSelectionTests(unittest.TestCase):
         source.touch()
         with patch("markolab_segment.cli.fit_syllables", return_value=source) as fit:
             fit.__name__ = "fit_syllables"
+            result = CliRunner().invoke(cli, [str(source)])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertEqual(fit.call_args.kwargs["num_models"], 5)
+            self.assertTrue(fit.call_args.kwargs["posterior_average"])
+            result = CliRunner().invoke(cli, ["--num-models=1", "--no-posterior-average", str(source)])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertEqual(fit.call_args.kwargs["num_models"], 1)
+            self.assertFalse(fit.call_args.kwargs["posterior_average"])
             result = CliRunner().invoke(cli, ["--num-models=3", "--seed=7", str(source)])
             self.assertEqual(result.exit_code, 0, result.output)
             self.assertEqual(fit.call_args.kwargs["num_models"], 3)
