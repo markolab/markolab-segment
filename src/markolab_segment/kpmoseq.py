@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from contextlib import contextmanager
+import csv
 from datetime import datetime, timezone
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
@@ -700,15 +701,26 @@ def estimate_fit_size(source, *, fps=None, stride=tuple(range(1, 6)), latent_dim
     return "\n".join(report)
 
 
-def _log_gpu_peak(data, frames, stage, reference_flag=None):
+def _log_gpu_peak(data, frames, stage, reference_flag=None, *, report_path=None):
     """Report JAX's process-wide high-water mark on backends that expose it."""
     for device in getattr(data.get("Y"), "devices", lambda: ())():
         if device.platform == "gpu":
-            peak = (device.memory_stats() or {}).get("peak_bytes_in_use")
+            try:
+                peak = (device.memory_stats() or {}).get("peak_bytes_in_use")
+            except (NotImplementedError, RuntimeError) as exc:
+                logger.warning("GPU memory statistics unavailable on %s: %s", device, exc)
+                continue
             if peak:
-                logger.info("Process peak JAX allocation on %s through %s: %.3f GiB", device, stage, peak / 2**30)
+                peak_gib = peak / 2**30
+                logger.info("Process peak JAX allocation on %s through %s: %.3f GiB", device, stage, peak_gib)
                 if reference_flag:
-                    logger.info("For a comparable run use %s %d %.3f", reference_flag, frames, peak / 2**30)
+                    logger.info("For a comparable run use %s %d %.3f", reference_flag, frames, peak_gib)
+                if report_path is not None:
+                    with report_path.open("a", newline="") as stream:
+                        writer = csv.writer(stream)
+                        if stream.tell() == 0:
+                            writer.writerow(("stage", "training_frames", "device", "process_peak_gib"))
+                        writer.writerow((stage, frames, str(device), f"{peak_gib:.3f}"))
 
 
 def _save_pca_scree(pca, project):
@@ -1129,13 +1141,16 @@ def _fit_model(
     return model
 
 
-def _fit_models(kpms, project, config, data, metadata, pca, *, num_models=DEFAULT_NUM_MODELS, seed=0, **options):
+def _fit_models(kpms, project, config, data, metadata, pca, *, training_frames,
+                num_models=DEFAULT_NUM_MODELS, seed=0, **options):
     """Fit seeds on identical data/PCA, then select one completed model by EML."""
     if num_models < 1 or not 0 <= seed <= seed + num_models - 1 < 2**32:
         raise ValueError("Provide a positive model count and seeds between 0 and 2**32 - 1.")
+    report_path = project / "gpu_memory.csv"
     if num_models == 1:
         model = _fit_model(kpms, project, config, data, metadata, pca,
                            model_name="model", seed=seed, **options)
+        _log_gpu_peak(data, training_frames, "fitting", "--reference-peak", report_path=report_path)
         return model, "model", seed
 
     records = []
@@ -1152,6 +1167,8 @@ def _fit_models(kpms, project, config, data, metadata, pca, *, num_models=DEFAUL
         except SamplerNaNError as exc:
             row.update(status="failed", error=str(exc))
             logger.warning("Excluding failed ensemble model %s from EML: %s", name, exc)
+        else:
+            _log_gpu_peak(data, training_frames, name, report_path=report_path)
         records.append(row)
         pd.DataFrame(records).to_csv(summary_path, index=False)
     completed = [row for row in records if row["status"] == "complete"]
@@ -1176,6 +1193,7 @@ def _fit_models(kpms, project, config, data, metadata, pca, *, num_models=DEFAUL
     _plot_eml_scores(summary, project)
     selected = completed[best]
     model, _, _, _ = kpms.load_checkpoint(project, selected["model_name"])
+    _log_gpu_peak(data, training_frames, "model selection", "--reference-peak", report_path=report_path)
     logger.info("Selected %s (seed %d), EML %.6g; labeling all frames with this model",
                 selected["model_name"], selected["seed"], scores[best])
     return model, selected["model_name"], selected["seed"]
@@ -1904,13 +1922,12 @@ def fit_syllables(
         )
         del training
         model, model_name, selected_seed = _fit_models(
-            kpms, project, config, data, metadata, pca, kappa=kappa,
+            kpms, project, config, data, metadata, pca, kappa=kappa, training_frames=training_frames,
             ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
             parallel=parallel, verbose=verbose, ar_only=ar_only, num_models=num_models, seed=seed,
             save_every=save_every,
         )
         full_iters = 0 if ar_only else fit_iters
-        _log_gpu_peak(data, training_frames, "fitting", "--reference-peak")
         iteration = ar_iters + full_iters
         since = recording_options.get("since")
         _save_fit_metrics(kpms, project, model, data, iteration, model_fps, {

@@ -25,7 +25,31 @@ class ModelSelectionTests(unittest.TestCase):
         self.data, self.metadata, self.pca = {}, {}, object()
 
     def fit(self, **options):
-        return km._fit_models(self.kpms, self.project, {}, self.data, self.metadata, self.pca, **options)
+        return km._fit_models(self.kpms, self.project, {}, self.data, self.metadata, self.pca,
+                              training_frames=1234, **options)
+
+    def test_gpu_peaks_are_saved_before_model_selection(self):
+        device = Mock(platform="gpu")
+        device.memory_stats.side_effect = [
+            {"peak_bytes_in_use": gib * 2**30} for gib in (2, 3, 3, 4)
+        ]
+        self.data["Y"] = Mock()
+        self.data["Y"].devices.return_value = [device]
+        report = self.project / "gpu_memory.csv"
+
+        def score_models(project_dir, model_names):
+            rows = pd.read_csv(report)
+            self.assertEqual(rows.stage.tolist(), model_names)
+            self.assertEqual(rows.process_peak_gib.tolist(), [2, 3, 3])
+            return [1, 2, 3], [0, 0, 0]
+
+        self.kpms.expected_marginal_likelihoods.side_effect = score_models
+        with patch.object(km, "_fit_model", return_value={}), patch.object(km, "_plot_eml_scores"):
+            self.fit(num_models=3)
+        rows = pd.read_csv(report)
+        self.assertEqual(rows.stage.iloc[-1], "model selection")
+        self.assertEqual(rows.process_peak_gib.iloc[-1], 4)
+        self.assertTrue((rows.training_frames == 1234).all())
 
     def test_distinct_seeds_shared_inputs_and_eml_winner(self):
         with patch.object(km, "_fit_model", return_value={}) as fit, patch.object(km, "_plot_eml_scores"):
