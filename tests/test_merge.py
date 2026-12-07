@@ -62,7 +62,7 @@ class MergeTests(unittest.TestCase):
     def test_default_output_in_working_directory(self):
         source = self.recording("a", ["ear", "hip"])
         runner = CliRunner()
-        output = Path("_kpms/kinematics_dataframe.parqet")
+        output = Path("_kpms/kinematics_dataframe.parquet")
         for directory_exists in (False, True):
             with self.subTest(directory_exists=directory_exists), runner.isolated_filesystem():
                 if directory_exists:
@@ -84,7 +84,7 @@ class MergeTests(unittest.TestCase):
             self.assertIn(f"Input file: {first}", result.output)
             self.assertIn(f"Input file: {second}", result.output)
             self.assertIn("Saved 24 rows from 2 recordings", result.output)
-            frames = pd.read_parquet("_kpms/kinematics_dataframe.parqet", columns=["source_file"])
+            frames = pd.read_parquet("_kpms/kinematics_dataframe.parquet", columns=["source_file"])
             self.assertEqual(frames.source_file.value_counts().to_dict(), {str(first): 12, str(second): 12})
 
     def test_no_sources_in_empty_directory(self):

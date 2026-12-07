@@ -75,7 +75,7 @@ logger = logging.getLogger(__package__)
               help="Include confidence-masked posture, centroid speeds, body and path turning, and turning coverage.")
 @click.option("--kinematics-confidence-threshold", type=click.FloatRange(min=0), default=CONFIDENCE_THRESHOLD,
               show_default=True, help="Minimum output confidence for each landmark contributing to a measure.")
-@click.option("-o", "--output", default="_kpms/kinematics_dataframe.parqet", show_default=True,
+@click.option("-o", "--output", default="_kpms/kinematics_dataframe.parquet", show_default=True,
               type=click.Path(dir_okay=False, path_type=Path),
               help="New frame-level Parquet file for markolab-segment-train-kpms, relative to the working directory.")
 @click.option("--verbose/--no-verbose", default=True, help="Include debug details alongside merge progress.")
@@ -341,6 +341,7 @@ def cli(sources, verbose, single_precision, **options):
 @click.option("--output", type=click.Path(file_okay=False, path_type=Path),
               help="Alias for --runs-dir.")
 @click.option("--kappa", "kappas", multiple=True, default=SCAN_KAPPAS,
+              show_default="100 to 1,000,000 in half-decade steps",
               type=click.FloatRange(min=0, min_open=True),
               help="Final-model kappa candidate. Repeat to supply a replacement grid.")
 @click.option("--target-duration", type=click.FloatRange(min=0, min_open=True),
