@@ -10,7 +10,7 @@ make_kpmoseq_train()      { _kpms_slurm_job train "$@"; }
 _kpms_slurm_job() {
     local task=$1
     shift
-    local stride=1 train_seconds='' flag value cmd
+    local stride=1 train_seconds=0 flag value cmd
     local env_name=depth-keys-blackwell
     local gpu_constraint='H200|H100|A100-80GB|gpu-rtxpro-blackwell'
     local -a positional=() model slurm
@@ -48,22 +48,19 @@ _kpms_slurm_job() {
             (( $# >= 1 )) || { echo 'Expected FILE [FILE ...]' >&2; return 2; }
             env_name=depth-keys
             slurm=(--ncpus 8 --wall-time 1:00:00 --memory 80GB)
-            model=(markolab-segment-pca --single-precision)
-            train_seconds=${train_seconds:-0} ;;
+            model=(markolab-segment-pca --single-precision) ;;
         kappa_scan)
             (( $# >= 2 )) || { echo 'Expected FILE [FILE ...] LATENT_DIM' >&2; return 2; }
             slurm=(--constraint "$gpu_constraint" --ngpus 1 --wall-time 5:00:00 --memory 45GB)
             model=(exec env -u LD_LIBRARY_PATH JAX_PLATFORMS=cuda markolab-segment-kappa-scan
                    --serial --latent-dim="${@: -1}")
-            set -- "${@:1:$(($# - 1))}"
-            train_seconds=${train_seconds:-0} ;;
+            set -- "${@:1:$(($# - 1))}" ;;
         train)
             (( $# >= 3 )) || { echo 'Expected FILE [FILE ...] LATENT_DIM KAPPA' >&2; return 2; }
             slurm=(--constraint "$gpu_constraint" --ngpus 1 --ncpus 4 --wall-time 3:00:00 --memory 45GB)
             model=(markolab-segment-train-kpms --syllable-movies --syllable-movie-grid 4 4
                    --serial --apply-parallel --apply-batch-size 8 --latent-dim="${@: -2:1}" --kappa "${@: -1}")
-            set -- "${@:1:$(($# - 2))}"
-            train_seconds=${train_seconds:-180} ;;
+            set -- "${@:1:$(($# - 2))}" ;;
     esac
 
     model+=(--skip-start-seconds=1 --interpolate-gap-frames=5

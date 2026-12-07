@@ -265,8 +265,8 @@ def _sampler_options(command):
 @_recording_options
 @_inferred_fps
 @_sampler_options
-@click.option("--train-seconds", type=click.FloatRange(min=0),
-              help="Training clip length per recording half. Defaults to all usable frames.")
+@click.option("--train-seconds", type=click.FloatRange(min=0), default=0,
+              help="Training clip length in seconds per recording half. Use 0 for all usable frames.")
 @click.option("--num-models", type=click.IntRange(min=1), default=DEFAULT_NUM_MODELS,
               help="For new runs, fit independent seeds and select one model by EML. Use 1 for a single fit.")
 @click.option("--save-every", type=click.IntRange(min=0), default=100,
