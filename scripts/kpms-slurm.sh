@@ -57,7 +57,7 @@ _kpms_slurm_job() {
             set -- "${@:1:$(($# - 1))}" ;;
         train)
             (( $# >= 3 )) || { echo 'Expected FILE [FILE ...] LATENT_DIM KAPPA' >&2; return 2; }
-            slurm=(--constraint "$gpu_constraint" --ngpus 1 --ncpus 4 --wall-time 3:00:00 --memory 45GB)
+            slurm=(--constraint "$gpu_constraint" --ngpus 1 --ncpus 4 --wall-time 36:00:00 --memory 45GB)
             model=(markolab-segment-train-kpms --syllable-movies --syllable-movie-grid 4 4
                    --serial --apply-parallel --apply-batch-size 8 --latent-dim="${@: -2:1}" --kappa "${@: -1}")
             set -- "${@:1:$(($# - 2))}" ;;
