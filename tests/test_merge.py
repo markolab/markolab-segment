@@ -82,6 +82,378 @@ class MergeTests(unittest.TestCase):
             }, stream)
         return source, ids
 
+    def clock_pair(self, name, *, flagged=True):
+        source, ids = self.paired(name)
+        ids = np.arange(len(ids)) + 2**35
+        mask = np.zeros(len(ids), bool)
+        events = []
+        if flagged:
+            mask[2:7] = True
+            events.append(dict(camera="other", source_row=7, step_ms=-21., isolated=True,
+                               device_step_ms=10., outlier_source_row=6,
+                               source_frame_id=int(ids[7]), output_start=2, output_stop=7,
+                               first_frame_id=int(ids[2]), last_frame_id=int(ids[6])))
+        clock = dict(schema=1, status="isolated_reversal" if flagged else "clean",
+                     events=events, event_count=len(events), affected_rows=int(mask.sum()),
+                     flag_dataset="host_clock_affected")
+        with h5py.File(source, "r+") as h5:
+            rows = np.arange(len(ids))
+            shifted = np.where(mask | (rows + 4 >= len(ids)), -1, rows + 4)
+            h5["source_row"] = np.stack([shifted, rows])
+            h5["source_row"].attrs["cameras"] = ["other", "ref"]
+            h5["frame_id"][:] = ids
+            h5["source_frame_id"][:] = np.stack([np.where(shifted < 0, -1, ids[shifted]), ids])
+            flags = h5.create_dataset("host_clock_affected", data=mask)
+            flags.attrs["reference_camera"] = "ref"
+            for field in ("status", "event_count", "affected_rows"):
+                flags.attrs[field] = clock[field]
+        meta = toml.load(source.with_suffix(".toml"))
+        meta["time_alignment"].update(requested=True, host_clock=clock)
+        source.with_suffix(".toml").write_text(toml.dumps(meta))
+        return source, ids
+
+    def trigger_pair(self, name, *, mode="relaxed", fault="ref"):
+        source, ids = self.clock_pair(name, flagged=False)
+        meta = toml.load(source.with_suffix(".toml"))
+        timing = meta["time_alignment"]
+        timing["cameras"]["ref"] = {"applied_offset_rows": 0}
+        missing = fault == "missing"
+        timing["frame_id_preserved"] = not missing
+        ranges = {"ref": [[5, 6]], "other": [[7, 8]], "missing": [[0, 12]], "clean": []}[fault]
+        for cam, info in timing["cameras"].items():
+            info["frame_id_available"] = not missing
+            info["frame_id_issue_source_ranges"] = ranges if missing or cam == fault else []
+        output = [[3, 4], [7, 8]] if fault == "other" else ranges
+        affected = np.zeros(len(ids), bool)
+        for start, stop in output:
+            affected[start:stop] = True
+        status = "missing" if missing else "unreliable" if ranges else "clean"
+        qc = dict(schema=1, mode=mode, status=status, flag_dataset="frame_id_affected",
+                  row_dataset="reference_row", affected_rows=int(affected.sum()),
+                  affected_output_ranges=output)
+        timing["frame_id_qc"] = qc
+        with h5py.File(source, "r+") as h:
+            h["reference_row"] = np.arange(len(ids))
+            h["reference_row"].attrs["camera"] = "ref"
+            flags = h.create_dataset("frame_id_affected", data=affected)
+            for k in ("mode", "status", "affected_rows"):
+                flags.attrs[k] = qc[k]
+            flags.attrs["reference_camera"] = "ref"
+            if fault == "ref":
+                ids[5] = ids[4]
+                h["frame_id"][:] = ids
+                h["source_frame_id"][1] = ids
+            elif fault == "other":
+                h["source_frame_id"][0, 3] = h["source_frame_id"][0, 2]
+            elif missing:
+                del h["frame_id"]
+                h["source_frame_id"][:] = -1
+        source.with_suffix(".toml").write_text(toml.dumps(meta))
+        return source, ids
+
+    def test_relaxed_ids_preserve_labels_and_expose_a_unique_row_key(self):
+        paths = []
+        for name, fault in zip("abcd", ("clean", "ref", "other", "missing")):
+            source, ids = self.trigger_pair(name, fault=fault)
+            paths.append(source)
+            if fault == "ref":
+                expected_ids = ids
+        old, _ = self.paired("e")
+        for fit in ("original", "conservative"):
+            self.output = self.root / (fit + ".parquet")
+            result = self.merge(*paths, old, "--trajectory", fit)
+            self.assertEqual(result.exit_code, 0, result.output)
+            table = pq.read_table(self.output)
+            self.assertEqual(table["reference_row"].to_pylist(), list(range(12)) * 5)
+            self.assertEqual(table["frame_id_qc_mode"].to_pylist(), ["relaxed"]*48 + [None]*12)
+            self.assertEqual(table["frame_id_qc_status"].to_pylist(),
+                             ["clean"]*12 + ["unreliable"]*24 + ["missing"]*12 + [None]*12)
+            self.assertEqual(table["frame_id_affected"].to_pylist(),
+                             [False]*12 + [i == 5 for i in range(12)] + [i in (3, 7) for i in range(12)]
+                             + [True]*12 + [None]*12)
+            self.assertEqual(table["frame_id"].to_pylist()[12:24], expected_ids.tolist())
+            self.assertEqual(table["frame_id"].to_pylist()[36:48], [None]*12)
+            self.assertEqual(table["shifted_camera_frame_id"].to_pylist()[36:48], [None]*12)
+            self.assertFalse(table.to_pandas().duplicated(["session_uuid", "reference_row"]).any())
+
+    def test_unverified_nonmonotonic_triggers_cannot_replace_an_existing_table(self):
+        valid, _ = self.trigger_pair("valid")
+        self.assertEqual(self.merge(valid).exit_code, 0)
+        previous = self.output.read_bytes()
+        for error in ("strict", "mask", "toml", "mapping", "row", "review", "unflagged", "source",
+                      "wrong_camera", "missing_ref_moved"):
+            with self.subTest(error=error):
+                source, _ = self.trigger_pair(error, mode="strict" if error == "strict" else "relaxed",
+                                              fault="missing" if error == "missing_ref_moved" else "ref")
+                sidecar = source.with_suffix(".toml")
+                meta = toml.load(sidecar)
+                with h5py.File(source, "r+") as h:
+                    if error == "mask":
+                        h["frame_id_affected"][5] = False
+                    elif error == "toml":
+                        del meta["time_alignment"]["frame_id_qc"]
+                    elif error == "mapping":
+                        meta["time_alignment"]["cameras"]["ref"]["frame_id_issue_source_ranges"] = []
+                    elif error == "row":
+                        h["reference_row"][5] = 4
+                    elif error == "review":
+                        meta["registration_qc"]["status"] = "review"
+                    elif error == "unflagged":
+                        h["frame_id"][9] = h["source_frame_id"][1, 9] = h["frame_id"][8]
+                    elif error == "source":
+                        h["source_frame_id"][0, 1] = -1
+                    elif error == "wrong_camera":
+                        h["source_frame_id"][0, 5] = h["source_frame_id"][0, 4]
+                    elif error == "missing_ref_moved":
+                        h["source_row"][1, 3] = 2
+                sidecar.write_text(toml.dumps(meta))
+                result = self.merge(source, "--overwrite")
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertEqual(self.output.read_bytes(), previous)
+
+    def repeat_recording(self, name):
+        source, ids = self.trigger_pair(name)
+        meta = toml.load(source.with_suffix(".toml"))
+        timing = meta["time_alignment"]
+        meta["cameras"] = timing["source_cameras"] = ["other", "ref"]
+        timing["max_skew_ms"] = 6.
+        timing["cameras"]["ref"].update(withheld_rows=2, withheld_output_ranges=[[7, 8], [11, 12]],
+                                         matched_rows=10, reassigned_rows=2,
+                                         frame_id_issue_source_ranges=[[5, 8], [11, 12]])
+        timing["cameras"]["other"].update(withheld_rows=4, matched_rows=8, withheld_output_ranges=[[8, 12]])
+        timing["frame_id_qc"].update(affected_rows=4, affected_output_ranges=[[5, 8], [11, 12]])
+        ids[6:8] -= 1
+        ids[11] = ids[10]
+        events = [dict(camera="ref", source_row=r, duplicate_of=r-1, pixels_verified=True,
+                       frame_index=r-1, frame_id=int(ids[r]), missing_slot=end,
+                       output_start=r, output_stop=end+1) for r, end in [(5, 7), (11, 11)]]
+        summary = dict(status="excluded", event_count=2, affected_rows=4,
+                       reassigned_observations=2, no_aligned_view_rows=1)
+        timing["repeated_frames"] = dict(schema=1, events=events, max_pairwise_skew_ms=2.0,
+            flag_dataset="repeated_frame_affected", count_dataset="aligned_camera_count",
+            source_mask_dataset="source_frame_repeated", **summary)
+        source.with_suffix(".toml").write_text(toml.dumps(meta))
+        with h5py.File(source, "r+") as h:
+            maps = h["source_row"][:]
+            maps[1, 5:8] = [6, 7, -1]
+            maps[1, 11] = -1
+            h["source_row"][:] = maps
+            h["frame_id"][:] = ids
+            h["source_frame_id"][1] = np.where(maps[1] >= 0, ids[maps[1]], -1)
+            raw = np.zeros_like(maps, bool)
+            raw[1, [5, 11]] = True
+            h["source_frame_repeated"] = raw
+            h["source_frame_repeated"].attrs["cameras"] = ["other", "ref"]
+            h["source_frame_repeated"].attrs["reference_camera"] = "ref"
+            affected = np.isin(np.arange(12), [5, 6, 7, 11])
+            h["frame_id_affected"][:] = affected
+            h["frame_id_affected"].attrs["affected_rows"] = 4
+            h["repeated_frame_affected"] = affected
+            h["repeated_frame_affected"].attrs.update(summary)
+            h["aligned_camera_count"] = (maps >= 0).sum(0)
+            for key in ("merged_keypoints_smooth", "merged_keypoints_conservative"):
+                h[key][-1] = np.nan
+            h["merged_keypoints_confidence"][8:, :, 0] = np.nan
+            h["merged_keypoints_confidence"][7, :, 1] = np.nan
+            h["merged_keypoints_confidence"][11, :, 1] = np.nan
+            h["proj_point_conf"] = h["merged_keypoints_confidence"][:].transpose(2, 0, 1)
+        return source, ids
+
+    def test_repeated_camera_is_separate_from_its_unchanged_trigger_label(self):
+        source, ids = self.repeat_recording("new")
+        old, _ = self.paired("old")
+        for fit in ("original", "conservative"):
+            r = self.merge(source, old, "--overwrite", "--trajectory", fit)
+            self.assertEqual(r.exit_code, 0, (r.output, r.exception))
+            table = pq.read_table(self.output)
+            self.assertEqual(len(table), 24)
+            self.assertEqual(table["frame_id"].to_pylist()[:12], ids.tolist())
+            self.assertEqual(table["repeated_frame_status"].to_pylist(), ["excluded"]*12 + [None]*12)
+            self.assertEqual(table["reference_source_row"].to_pylist()[5:8], [6, 7, None])
+            self.assertEqual(table["reference_source_frame_id"].to_pylist()[5:8], [ids[6], ids[7], None])
+            self.assertEqual(table["repeated_frame_detected"].to_pylist()[5:8], [True, False, False])
+            self.assertEqual(table["repeated_frame_affected"].to_pylist()[5:8], [True]*3)
+            self.assertEqual(table["repeated_frame_cameras"][5].as_py(), ["ref"])
+            self.assertEqual(table["reassigned_cameras"][6].as_py(), ["ref"])
+            self.assertEqual(table["excluded_cameras"][7].as_py(), ["ref"])
+            self.assertEqual(table["aligned_camera_count"].to_pylist()[5:8], [2, 2, 1])
+            self.assertTrue(table["no_aligned_views"][11].as_py())
+            for field in ("ear_x_mm", "ear_y_mm", "ear_z_mm", "hip_confidence"):
+                self.assertIsNone(table[field][11].as_py())
+            self.assertEqual(table["no_aligned_views"].null_count, 12)
+
+    def test_repeated_frame_without_trigger_columns_never_invents_a_trigger(self):
+        source, _ = self.repeat_recording("without_ids")
+        sidecar = source.with_suffix(".toml")
+        meta = toml.load(sidecar)
+        timing = meta["time_alignment"]
+        timing["frame_id_preserved"] = False
+        timing["frame_id_qc"].update(status="missing", affected_rows=12,
+                                     affected_output_ranges=[[0, 12]])
+        for info in timing["cameras"].values():
+            info.update(frame_id_available=False, frame_id_issue_source_ranges=[[0, 12]])
+        for event in timing["repeated_frames"]["events"]:
+            del event["frame_id"]
+        with h5py.File(source, "r+") as h:
+            del h["frame_id"]
+            h["source_frame_id"][:] = -1
+            h["frame_id_affected"][:] = True
+            h["frame_id_affected"].attrs.update(status="missing", affected_rows=12)
+        sidecar.write_text(toml.dumps(meta))
+        result = self.merge(source, "--trajectory", "conservative")
+        self.assertEqual(result.exit_code, 0, (result.output, result.exception))
+        table = pq.read_table(self.output)
+        for key in ("frame_id", "reference_source_frame_id", "shifted_camera_frame_id"):
+            self.assertEqual(table[key].null_count, 12)
+        self.assertEqual(table["reference_source_row"].to_pylist()[5:8], [6, 7, None])
+        self.assertEqual(table["repeated_frame_status"][5].as_py(), "excluded")
+
+    def test_repeat_evidence_is_checked_before_overwrite(self):
+        old, _ = self.paired("prior")
+        self.assertEqual(self.merge(old).exit_code, 0)
+        before = self.output.read_bytes()
+        for case in ("reuse", "id", "count", "flag", "view", "score", "pose", "status",
+                     "camera", "event", "missing", "mode", "evidence", "unrequested", "raw",
+                     "projected", "skew", "order", "unflagged", "matched"):
+            with self.subTest(case=case):
+                path, _ = self.repeat_recording(case)
+                sidecar = path.with_suffix(".toml")
+                m = toml.load(sidecar)
+                t = m["time_alignment"]
+                q = t["repeated_frames"]
+                with h5py.File(path, "r+") as h:
+                    if case == "reuse":
+                        h["source_row"][1, 5] = 5
+                    elif case == "id":
+                        h["source_frame_id"][1, 6] += 1
+                    elif case == "count":
+                        h["aligned_camera_count"][7] = 2
+                    elif case == "flag":
+                        h["repeated_frame_affected"][5] = False
+                    elif case == "view":
+                        del h["source_frame_repeated"]
+                    elif case == "raw":
+                        h["source_frame_repeated"][1, 5] = False
+                    elif case == "score":
+                        h["merged_keypoints_confidence"][7, 1, 1] = 0.85
+                    elif case == "pose":
+                        h["merged_keypoints_smooth"][11] = 100
+                    elif case == "status":
+                        q["status"] = "clean"
+                    elif case == "camera":
+                        q["events"][0]["camera"] = "third"
+                    elif case == "event":
+                        q["events"][0]["missing_slot"] += 1
+                    elif case == "missing":
+                        del t["repeated_frames"]
+                    elif case == "mode":
+                        t["frame_id_qc"]["mode"] = "strict"
+                    elif case == "evidence":
+                        q["events"][0]["pixels_verified"] = False
+                    elif case == "unrequested":
+                        t["requested"] = False
+                    elif case == "projected":
+                        h["proj_point_conf"][1, 7, 1] = .3
+                    elif case == "skew":
+                        q["max_pairwise_skew_ms"] = 6.01
+                    elif case == "order":
+                        t["source_cameras"].reverse()
+                    elif case == "unflagged":
+                        t["cameras"]["ref"]["frame_id_issue_source_ranges"] = [[5, 6], [11, 12]]
+                    elif case == "matched":
+                        t["cameras"]["ref"]["matched_rows"] = 11
+                sidecar.write_text(toml.dumps(m))
+                self.assertNotEqual(self.merge(path, "--overwrite").exit_code, 0)
+                self.assertEqual(self.output.read_bytes(), before)
+
+    def test_host_clock_flags_follow_reference_rows_in_both_fits(self):
+        old, _ = self.paired("a-old")
+        clean, _ = self.clock_pair("b-clean", flagged=False)
+        flagged, ids = self.clock_pair("c-flagged")
+        for fit in ("original", "conservative"):
+            self.output = self.root / (fit + ".parquet")
+            result = self.merge("--trajectory", fit, old, clean, flagged)
+            self.assertEqual(result.exit_code, 0, result.output)
+            t = pq.read_table(self.output)
+            self.assertEqual(t["host_clock_affected"].type, pa.bool_())
+            self.assertEqual(t["host_clock_status"].to_pylist(),
+                             [None]*12 + ["clean"]*12 + ["isolated_reversal"]*12)
+            self.assertEqual(t["host_clock_event_count"].to_pylist(), [None]*12 + [0]*12 + [1]*12)
+            self.assertEqual(t["host_clock_affected"].to_pylist(),
+                             [None]*12 + [False]*14 + [True]*5 + [False]*5)
+            for field, value in (("camera", "other"), ("step_ms", -21.), ("source_row", 7)):
+                self.assertEqual(t["host_clock_" + field].to_pylist(), [None]*26 + [value]*5 + [None]*5)
+            self.assertEqual(t["frame_id"].to_pylist()[-12:], ids.tolist())
+            self.assertEqual(t["shifted_camera_frame_id"].to_pylist()[26:31], [None]*5)
+            self.assertEqual(t["shifted_camera_frame_id"].to_pylist()[-4:], [None]*4)
+
+    def test_unavailable_clocks_and_review_are_distinct_from_a_clean_recording(self):
+        missing, _ = self.clock_pair("a-missing", flagged=False)
+        review, _ = self.clock_pair("b-review")
+        for source, status in ((missing, "unavailable"), (review, "review")):
+            sidecar = source.with_suffix(".toml")
+            meta = toml.load(sidecar)
+            host = meta["time_alignment"]["host_clock"]
+            host["status"] = status
+            meta["registration_qc"]["status"] = "review"
+            if status == "review":
+                host["events"][0].update(step_ms=0., isolated=False)
+            sidecar.write_text(toml.dumps(meta))
+            with h5py.File(source, "r+") as h:
+                h["host_clock_affected"].attrs["status"] = status
+        result = self.merge(missing, review)
+        self.assertEqual(result.exit_code, 0, result.output)
+        t = pq.read_table(self.output)
+        self.assertEqual(t["host_clock_status"].to_pylist(), ["unavailable"]*12 + ["review"]*12)
+        self.assertEqual(t["host_clock_affected"].to_pylist(),
+                         [None]*12 + [False]*2 + [True]*5 + [False]*5)
+        self.assertEqual(t["host_clock_event_count"].to_pylist(), [None]*12 + [1]*12)
+
+    def test_invalid_clock_flags_cannot_replace_a_previous_export(self):
+        source, _ = self.clock_pair("valid")
+        self.assertEqual(self.merge(source).exit_code, 0)
+        previous = self.output.read_bytes()
+        for error in ("absent", "mask", "counts", "camera", "range", "trigger", "used", "metadata",
+                      "requested", "isolated", "outlier", "device", "adjacent"):
+            with self.subTest(error=error):
+                bad, ids = self.clock_pair(error)
+                meta = toml.load(bad.with_suffix(".toml"))
+                timing = meta["time_alignment"]
+                event = timing["host_clock"]["events"][0]
+                with h5py.File(bad, "r+") as h:
+                    if error == "absent":
+                        del h["host_clock_affected"]
+                    elif error == "mask":
+                        h["host_clock_affected"][1:3] = [True, False]
+                    elif error == "counts":
+                        h["host_clock_affected"].attrs["event_count"] = 3
+                    elif error == "camera":
+                        event["camera"] = "missing"
+                    elif error == "range":
+                        event["output_stop"] += 1
+                    elif error == "trigger":
+                        event["first_frame_id"] += 1
+                    elif error == "used":
+                        h["source_row"][0, 2] = 6
+                        h["source_frame_id"][0, 2] = ids[6]
+                    elif error == "requested":
+                        timing["requested"] = "false"
+                    elif error == "isolated":
+                        event["isolated"] = "false"
+                    elif error == "outlier":
+                        event["outlier_source_row"] = 0
+                    elif error == "device":
+                        event["device_step_ms"] = 0.
+                    elif error == "adjacent":
+                        h["source_row"][0, 1] = h["source_frame_id"][0, 1] = -1
+                    else:
+                        del timing["host_clock"]
+                bad.with_suffix(".toml").write_text(toml.dumps(meta))
+                result = self.merge(source, bad, "--overwrite")
+                self.assertNotEqual(result.exit_code, 0, result.output)
+                self.assertIn("host clock", result.output.lower())
+                self.assertEqual(self.output.read_bytes(), previous)
+
     def test_select_paired_trajectory_preserves_gapped_reference_ids(self):
         source, ids = self.paired()
         result = self.merge(source)
@@ -335,7 +707,7 @@ class MergeTests(unittest.TestCase):
             self.assertIn("Use v1", self.merge(old).output)
         result = self.merge(self.root)
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(pd.read_parquet(self.output).source_file.unique().tolist(), [str(good)])
+        self.assertEqual(pd.read_parquet(self.output).source_file.unique().tolist(), [str(good.resolve())])
 
     def test_default_output_in_working_directory(self):
         source = self.recording("a", ["ear", "hip"])

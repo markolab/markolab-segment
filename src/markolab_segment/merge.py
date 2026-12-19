@@ -20,6 +20,7 @@ from .kpmoseq import (
     CONFIDENCE_TEMPLATE, CONFIDENCE_THRESHOLD, COORDINATE_TEMPLATE, RECONSTRUCTION_CONFIDENCE_FACTOR,
     SESSION_KEY, TIMESTAMP_KEY,
 )
+from .repeats import repeat_columns
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +38,96 @@ def _supported_directory(source):
     return True
 
 
-def _frame_ids(h5, metadata, nframes, *, required):
+def _flag_ranges(ranges, nframes):
+    if not isinstance(ranges, list):
+        raise ValueError("Missing frame_id QC ranges.")
+    mask = np.zeros(nframes, bool)
+    previous = -1
+    for interval in ranges:
+        if (not isinstance(interval, list) or len(interval) != 2
+                or any(type(x) is not int for x in interval)
+                or not previous < interval[0] < interval[1] <= nframes):
+            raise ValueError("Invalid frame_id QC range.")
+        mask[slice(*interval)] = True
+        previous = interval[1]
+    return mask
+
+
+def _frame_id_policy(h5, metadata, nframes, sources=None):
+    """Only a matched QC record can explicitly authorize non-unique trigger labels."""
+    timing = metadata.get("time_alignment", {})
+    qc = timing.get("frame_id_qc")
+    rows = np.arange(nframes, dtype=np.int64)
+    key = "frame_id_affected"
+    columns = {"reference_row": pa.array(rows), "frame_id_qc_mode": pa.nulls(nframes, pa.string()),
+               "frame_id_qc_status": pa.nulls(nframes, pa.string()), key: pa.nulls(nframes, pa.bool_())}
+    if qc is None and key not in h5 and "reference_row" not in h5:
+        return None, columns
+    if (not isinstance(qc, dict) or qc.get("schema") != 1
+            or qc.get("flag_dataset") != key or qc.get("row_dataset") != "reference_row"
+            or key not in h5 or "reference_row" not in h5 or "source_frame_id" not in h5
+            or "source_row" not in h5 or not timing.get("cameras")):
+        raise ValueError("Missing paired frame_id QC provenance.")
+    mode, status = qc.get("mode"), qc.get("status")
+    ref = metadata["reference_camera"]
+    flags = h5[key]
+    index = h5["reference_row"]
+    expected = _flag_ranges(qc.get("affected_output_ranges"), nframes)
+    if (mode not in ("strict", "relaxed") or status not in ("clean", "unreliable", "missing")
+            or (status == "clean") != (not expected.any())
+            or flags.dtype.kind != "b" or not np.array_equal(expected, flags[:])
+            or flags.attrs.get("reference_camera") != ref or index.attrs.get("camera") != ref
+            or index.dtype.kind not in "iu" or not np.array_equal(index[:], rows)
+            or type(qc.get("affected_rows")) is not int or qc["affected_rows"] != int(expected.sum())
+            or any(flags.attrs.get(k) != qc[k] for k in ("mode", "status", "affected_rows"))):
+        raise ValueError("Inconsistent HDF5 and TOML frame_id QC.")
+    maps = h5["source_row"]
+    ids = h5["source_frame_id"]
+    names = list(maps.attrs.get("cameras", []))
+    if (len(names) != len(set(names)) or set(names) != set(timing["cameras"]) or ref not in names
+            or list(ids.attrs.get("cameras", [])) != names or maps.dtype.kind != "i"
+            or maps.shape != (len(names), nframes) or ids.shape != maps.shape or ids.dtype.kind != "i"):
+        raise ValueError("Cannot match frame_id QC to the source cameras.")
+    projected = np.zeros(nframes, bool)
+    no_ids = False
+    for i, name in enumerate(names):
+        info = timing["cameras"][name]
+        bad = _flag_ranges(info.get("frame_id_issue_source_ranges"), nframes)
+        mapping, triggers = maps[i], ids[i]
+        used = mapping >= 0
+        available = info.get("frame_id_available")
+        if (type(available) is not bool or (mapping < -1).any() or (mapping >= nframes).any()
+                or (triggers < -1).any() or not np.array_equal(triggers >= 0, used & available)
+                or (not available and not bad.all())):
+            raise ValueError("Inconsistent source rows and frame_id availability.")
+        if name == ref and (available != ("frame_id" in h5) or available != timing.get("frame_id_preserved")):
+            raise ValueError("Inconsistent preserved reference frame_id.")
+        offset = info.get("applied_offset_rows")
+        if (type(offset) is not int or (name == ref and offset != 0)
+                or (sources is None and (not np.array_equal(mapping[used], rows[used] + offset)
+                                         or (offset == 0 and not used.all())))):
+            raise ValueError("Inconsistent source row order for frame_id QC.")
+        # Another camera's flag cannot authorize a duplicate on this view.
+        if available:
+            mapped_bad = bad[mapping[used]]
+            repeated = np.diff(triggers[used]) <= 0
+            if repeated.any() and (mode != "relaxed" or (repeated & ~mapped_bad[1:]).any()):
+                raise ValueError("Unverified non-advancing source frame_id.")
+        projected |= bad
+        projected[used] |= bad[mapping[used]]
+        no_ids |= not available
+    if not np.array_equal(projected, expected) or no_ids != (status == "missing"):
+        raise ValueError("Frame_id QC flags disagree with the source mapping.")
+    if mode == "relaxed" and status != "clean":
+        if metadata.get("registration_qc", {}).get("status") != "pass":
+            raise ValueError("Relaxed frame IDs require passing alignment QC.")
+    columns["frame_id_qc_mode"] = pa.repeat(pa.scalar(mode, pa.string()), nframes)
+    columns["frame_id_qc_status"] = pa.repeat(pa.scalar(status, pa.string()), nframes)
+    columns[key] = pa.array(expected)
+    return (expected if mode == "relaxed" else None), columns
+
+
+def _frame_ids(h5, metadata, nframes, *, required, relaxed=None, sources=None):
     """Never infer a trigger from a row number or a floating-point clock."""
     for key in ("frame_id", "index/frame_id"):
         if key in h5:
@@ -48,24 +138,29 @@ def _frame_ids(h5, metadata, nframes, *, required):
             ids = dataset[...]
             if (ids.shape != (nframes,) or ids.dtype.kind not in "iu"
                     or (ids < 0).any() or (ids > np.iinfo(np.int64).max).any()
-                    or (ids[1:] <= ids[:-1]).any()):
+                    or ((ids[1:] <= ids[:-1]) & (True if relaxed is None else ~relaxed[1:])).any()):
                 raise ValueError("Expected one nonnegative, strictly increasing integer frame_id per frame.")
             if "source_frame_id" in h5 and "cameras" in h5["source_frame_id"].attrs:
                 source_ids = h5["source_frame_id"]
                 cameras = list(source_ids.attrs["cameras"])
                 ref = metadata["reference_camera"]
+                expected = ids
+                if sources is not None:
+                    mapping = sources[ref]
+                    expected = np.where(mapping >= 0, ids[mapping].astype(np.int64), -1)
                 if (source_ids.shape != (len(cameras), nframes) or cameras.count(ref) != 1
-                        or not np.array_equal(source_ids[cameras.index(ref)], ids)):
+                        or not np.array_equal(source_ids[cameras.index(ref)], expected)):
                     raise ValueError("frame_id and source_frame_id disagree for the reference camera.")
             if "source_row" in h5:
                 rows = h5["source_row"]
                 cameras = list(rows.attrs.get("cameras", []))
                 ref = metadata["reference_camera"]
                 if (rows.shape != (len(cameras), nframes) or cameras.count(ref) != 1
-                        or not np.array_equal(rows[cameras.index(ref)], np.arange(nframes))):
+                        or not np.array_equal(rows[cameras.index(ref)],
+                                              np.arange(nframes) if sources is None else sources[ref])):
                     raise ValueError("Reference source_row must preserve the original row order.")
             return pa.array(ids, pa.int64())
-    if required or metadata.get("time_alignment", {}).get("frame_id_preserved"):
+    if ((required and relaxed is None) or metadata.get("time_alignment", {}).get("frame_id_preserved")):
         raise ValueError("Missing reference frame_id for the checked trajectory.")
     return pa.nulls(nframes, type=pa.int64())
 
@@ -99,7 +194,7 @@ def _alignment(metadata):
     return camera, offset
 
 
-def _shifted_ids(h5, camera, nframes, info):
+def _shifted_ids(h5, camera, nframes, info, relaxed=None, sources=None):
     """Keep the paired camera's actual trigger separate from the reference join key."""
     if camera is None:
         return pa.nulls(nframes, type=pa.int64())
@@ -115,10 +210,17 @@ def _shifted_ids(h5, camera, nframes, info):
     if ids.dtype.kind not in "iu" or (ids < -1).any() or (ids > np.iinfo(np.int64).max).any():
         raise ValueError("Invalid shifted camera source_frame_id.")
     missing = ids == -1
+    unknown = relaxed is not None and info.get("frame_id_available") is False
+    if unknown:
+        source = h5["source_row"]
+        missing = source[list(source.attrs["cameras"]).index(camera)] < 0
     valid = ids[~missing]
-    if (valid[1:] <= valid[:-1]).any() or info.get("withheld_rows", missing.sum()) != missing.sum():
+    bad = valid[1:] <= valid[:-1]
+    if relaxed is not None:
+        bad &= ~relaxed[~missing][1:]
+    if bad.any() or info.get("withheld_rows", missing.sum()) != missing.sum():
         raise ValueError("Inconsistent shifted camera triggers or withheld row count.")
-    expected = np.arange(nframes) + info["applied_offset_rows"]
+    expected = np.arange(nframes) + info["applied_offset_rows"] if sources is None else sources[camera]
     if ((expected[~missing] < 0) | (expected[~missing] >= nframes)).any():
         raise ValueError("Out-of-bounds shifted camera trigger.")
     if "source_row" in h5:
@@ -128,10 +230,90 @@ def _shifted_ids(h5, camera, nframes, info):
             raise ValueError("Cannot identify the shifted camera in source_row.")
         if not np.array_equal(rows[cameras.index(camera)], np.where(missing, -1, expected)):
             raise ValueError("source_row and applied camera offset disagree.")
-    return pa.array(ids, type=pa.int64(), mask=missing)
+    return pa.nulls(nframes, pa.int64()) if unknown else pa.array(ids, type=pa.int64(), mask=missing)
 
 
-def _timing_columns(h5, metadata, nframes):
+def _host_clock_columns(h5, timing, nframes):
+    """Carry host-clock events on the original reference rows, without shifting again."""
+    key = "host_clock_affected"
+    clock = timing.get("host_clock")
+    fields = {"host_clock_status": pa.string(), "host_clock_event_count": pa.int64(),
+              key: pa.bool_(), "host_clock_camera": pa.string(),
+              "host_clock_source_row": pa.int64(), "host_clock_step_ms": pa.float64()}
+    columns = {name: pa.nulls(nframes, type=dtype) for name, dtype in fields.items()}
+    if clock is None and key not in h5:
+        return columns  # Legacy files have unknown flags, never implicit False.
+    if (not isinstance(clock, dict) or type(clock.get("schema")) is not int or clock["schema"] != 1
+            or clock.get("flag_dataset") != key or key not in h5):
+        raise ValueError("Missing or unsupported host clock provenance in HDF5 or TOML.")
+    dataset = h5[key]
+    status = clock.get("status")
+    events = clock.get("events")
+    if (not isinstance(dataset, h5py.Dataset) or dataset.shape != (nframes,)
+            or dataset.dtype.kind != "b" or not isinstance(events, list)
+            or status not in ("clean", "unavailable", "isolated_reversal", "review")
+            or bool(events) != (status in ("isolated_reversal", "review"))
+            or type(clock.get("event_count")) is not int or clock["event_count"] != len(events)
+            or type(clock.get("affected_rows")) is not int
+            or dataset.attrs.get("reference_camera") != timing.get("reference_camera")
+            or any(dataset.attrs.get(k) != clock[k] for k in ("status", "event_count", "affected_rows"))):
+        raise ValueError("Inconsistent host clock metadata in the paired files.")
+    mask = dataset[...]
+    affected = np.zeros(nframes, dtype=bool)
+    row_events = [None] * nframes
+    ref_ids = h5["frame_id"][...] if "frame_id" in h5 else None
+    for event in events:
+        if not isinstance(event, dict):
+            raise ValueError("Expected a host clock event table.")
+        cam, step = event.get("camera"), event.get("step_ms")
+        row = event.get("source_row")
+        start, stop = event.get("output_start"), event.get("output_stop")
+        if (not isinstance(cam, str) or cam not in timing["cameras"]
+                or type(step) not in (int, float) or not np.isfinite(step) or step > 0
+                or type(row) is not int or not 0 < row < nframes
+                or type(start) is not int or type(stop) is not int or not 0 <= start < stop <= nframes):
+            raise ValueError("Invalid host clock event or output range.")
+        offset = timing["cameras"][cam]["applied_offset_rows"]
+        if (start != max(0, min(row, row - 1 - offset))
+                or stop != min(nframes, max(row, row + 1 - offset))
+                or (ref_ids is not None and (event.get("first_frame_id") != ref_ids[start]
+                                             or event.get("last_frame_id") != ref_ids[stop - 1]))):
+            raise ValueError("Host clock event and reference triggers disagree.")
+        if status == "isolated_reversal":
+            device_step = event.get("device_step_ms")
+            outlier = event.get("outlier_source_row")
+            if (timing.get("requested") is not True or timing.get("applied") is not True
+                    or timing.get("camera") != cam or step >= 0 or event.get("isolated") is not True
+                    or type(device_step) not in (int, float) or not np.isfinite(device_step)
+                    or device_step <= 0 or type(outlier) is not int or outlier not in (row - 1, row)
+                    or ref_ids is None or start == 0 or stop == nframes or affected[start:stop].any()):
+                raise ValueError("Inconsistent isolated host clock reversal.")
+            for name in ("source_row", "source_frame_id"):
+                data = h5.get(name)
+                cameras = list(data.attrs.get("cameras", [])) if data is not None else []
+                if (cameras.count(cam) != 1 or data.shape != (len(cameras), nframes)
+                        or np.any(data[cameras.index(cam), start:stop] != -1)):
+                    raise ValueError("The affected camera was used during a host clock reversal.")
+                if data[cameras.index(cam), start - 1] < 0 or data[cameras.index(cam), stop] < 0:
+                    raise ValueError("Missing valid matches around a host clock reversal.")
+        for i in range(start, stop):
+            # Overlapping unresolved events stay flagged. See TOML for all contributors.
+            row_events[i] = None if affected[i] else event
+        affected[start:stop] = True
+    if clock["affected_rows"] != int(mask.sum()) or not np.array_equal(affected, mask):
+        raise ValueError("Host clock flags do not match the TOML event ranges.")
+    columns["host_clock_status"] = pa.repeat(pa.scalar(status, pa.string()), nframes)
+    if status != "unavailable":
+        columns["host_clock_event_count"] = pa.repeat(pa.scalar(len(events), pa.int64()), nframes)
+        columns[key] = pa.array(mask, type=pa.bool_())
+    if events:
+        for field in ("camera", "source_row", "step_ms"):
+            name = "host_clock_" + field
+            columns[name] = pa.array([e[field] if e else None for e in row_events], type=fields[name])
+    return columns
+
+
+def _timing_columns(h5, metadata, nframes, relaxed=None, sources=None):
     """Expose session timing in every row, without re-applying the correction."""
     timing = metadata.get("time_alignment", {})
     camera, offset = _alignment(metadata)
@@ -164,7 +346,8 @@ def _timing_columns(h5, metadata, nframes):
         "observation_shift_ms": repeated(observed, pa.float64()),
         "median_skew_before_ms": repeated(before, pa.float64()),
         "median_skew_after_ms": repeated(after, pa.float64()),
-        "shifted_camera_frame_id": _shifted_ids(h5, camera, nframes, info),
+        "shifted_camera_frame_id": _shifted_ids(h5, camera, nframes, info, relaxed, sources),
+        **_host_clock_columns(h5, timing, nframes),
     }
 
 
@@ -272,8 +455,17 @@ def read_recording(source, *, trajectory="original", denoise=False, cable_repair
         xyz = h5[dataset][...]
         if xyz.ndim != 3 or not len(xyz) or xyz.shape[2] != 3 or not xyz.shape[1]:
             raise ValueError(f"Expected {dataset} with shape (frames, landmarks, 3).")
-        ids = _frame_ids(h5, metadata, len(xyz), required=trajectory == "conservative")
-        timing = _timing_columns(h5, metadata, len(xyz))
+        sources, repeats = repeat_columns(h5, metadata, len(xyz))
+        empty = np.zeros(len(xyz), bool) if sources is None else repeats["no_aligned_views"].to_numpy(
+            zero_copy_only=False)
+        if np.isfinite(xyz[empty]).any():
+            raise ValueError("A pose was published with no aligned camera observations.")
+        relaxed, frame_qc = _frame_id_policy(h5, metadata, len(xyz), sources)
+        ids = _frame_ids(h5, metadata, len(xyz), required=trajectory == "conservative",
+                         relaxed=relaxed, sources=sources)
+        timing = _timing_columns(h5, metadata, len(xyz), relaxed, sources)
+        timing.update(frame_qc)
+        timing.update(repeats)
         times = _timestamps(h5, source, len(xyz))
         floor_mm = _floor_distance(h5, metadata, source.parent)
         scores = h5["merged_keypoints_confidence"].astype(np.float32)[...]
@@ -317,6 +509,15 @@ def read_recording(source, *, trajectory="original", denoise=False, cable_repair
         if cable_repair and "snout" in mapping:
             scores[rejected, mapping["snout"]] = 0
 
+    if empty.any() and denoised:
+        # A time with no image is kept for joins, even if a denoiser can interpolate it.
+        xyz[empty] = np.nan
+        scores[empty] = np.nan
+        reconstructed[empty] = False
+        if cable_repair:
+            repaired_z[empty] = False
+            rejected[empty] = False
+
     columns = {
         TIMESTAMP_KEY: times,
         "frame_id": ids,
@@ -326,10 +527,10 @@ def read_recording(source, *, trajectory="original", denoise=False, cable_repair
     }
     for part, index in sorted(mapping.items()):
         for axis, values in zip("xyz", xyz[:, index].T):
-            columns[COORDINATE_TEMPLATE.format(part=part, axis=axis)] = pa.array(values, pa.float32())
-        columns[CONFIDENCE_TEMPLATE.format(part=part)] = pa.array(scores[:, index], pa.float32())
+            columns[COORDINATE_TEMPLATE.format(part=part, axis=axis)] = pa.array(values, pa.float32(), mask=empty)
+        columns[CONFIDENCE_TEMPLATE.format(part=part)] = pa.array(scores[:, index], pa.float32(), mask=empty)
         if denoised:
-            columns[f"{part}_confidence_raw"] = pa.array(camera_scores[:, index], pa.float32())
+            columns[f"{part}_confidence_raw"] = pa.array(camera_scores[:, index], pa.float32(), mask=empty)
             columns[f"{part}_reconstructed"] = pa.array(reconstructed[:, index])
         if cable_repair:
             columns[f"{part}_cable_z_repaired"] = pa.array(repaired_z[:, index])
@@ -342,7 +543,7 @@ def read_recording(source, *, trajectory="original", denoise=False, cable_repair
         logger.info("Estimating kinematics with confidence threshold %g", kinematics_confidence_threshold)
         measures = estimate_kinematics(xyz, scores, times, mapping,
                                        confidence_threshold=kinematics_confidence_threshold)
-        columns.update({name: pa.array(values, pa.float32()) for name, values in measures.items()})
+        columns.update({name: pa.array(values, pa.float32(), mask=empty) for name, values in measures.items()})
 
     # A recording keeps its ID across conversions from the same path.
     labels = {SESSION_KEY: str(uuid5(NAMESPACE_URL, source.as_uri())), "source_file": str(source)}

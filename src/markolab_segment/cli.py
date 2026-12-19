@@ -98,8 +98,27 @@ def merge_cli(sources, verbose, **options):
     observation_shift_ms is the signed median movement onto the output clock
     (negative means earlier). median_skew_before_ms and median_skew_after_ms
     are camera minus reference. shifted_camera_frame_id is the source trigger
-    when available. Use frame_id for reference joins. No extra shift is made.
+    when available. Use frame_id for verified trigger joins. No extra shift is made.
     Use separate output files for the original and conservative trajectories.
+
+    host_clock_affected marks individual reference rows near a non-advancing
+    camera host clock. host_clock_status and host_clock_event_count describe
+    the recording. Filter on host_clock_affected for either trajectory.
+    host_clock_camera, host_clock_source_row and host_clock_step_ms identify
+    the event on affected rows. Older unchecked flags are null.
+
+    frame_id_qc_mode records strict or relaxed trigger checks. If
+    frame_id_qc_status is unreliable or missing, use session_uuid and
+    reference_row within the recording. frame_id keeps the recorded trigger
+    when available. frame_id_affected marks problematic labels. Do not use
+    them to align other instruments.
+
+    repeated_frame_detected and repeated_frame_cameras describe copies in
+    the original videos. repeated_frame_affected also covers delayed images
+    realigned after a copy. Inspect reassigned_cameras, excluded_cameras,
+    aligned_camera_count, reference_source_row and reference_source_frame_id
+    for the actual observations. Counts describe synchronized images before
+    per-landmark checks. no_aligned_views marks null pose and kinematics.
 
     Both trajectories retain registration_status and registration_transform_source
     from the merged TOML. For a session_fit, registration_refit_attempted is true
