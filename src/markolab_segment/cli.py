@@ -55,6 +55,9 @@ logger = logging.getLogger(__package__)
 
 @click.command()
 @click.argument("sources", nargs=-1, type=click.Path(exists=True, path_type=Path))
+@click.option("--trajectory", type=click.Choice(["original", "conservative"]), default="original", show_default=True,
+              help="Read merged_keypoints_smooth or the paired merged_keypoints_conservative. "
+                   "Selection runs before any optional denoising. Missing conservative data is an error.")
 @click.option("--denoise", is_flag=True,
               help="Fit heading-aligned PCA to measured landmarks (camera score >= 0.5), including the tail. "
                    "Linearly fill gaps of up to five frames between trusted points on the same clock segment. "
@@ -83,7 +86,17 @@ def merge_cli(sources, verbose, **options):
     """Merge 3D keypoint HDF5 files into one Parquet file.
 
     With no SOURCES, recursively search the current directory for merged_keypoints.h5.
-    Supply files or directories to limit the search. Progress and diagnostics go to stderr.
+    Supply files or directories to limit the search. Versioned keypoint directories
+    other than v1 are skipped. Progress and diagnostics go to stderr.
+
+    frame_id is the reference camera trigger, with gaps preserved. Older files
+    without reference triggers have null IDs. For time_shift_camera, positive
+    time_shift_rows and nominal time_shift_ms select later source rows.
+    observation_shift_ms is the signed median movement onto the output clock
+    (negative means earlier). median_skew_before_ms and median_skew_after_ms
+    are camera minus reference. shifted_camera_frame_id is the source trigger
+    when available. Use frame_id for reference joins. No extra shift is made.
+    Use separate output files for the original and conservative trajectories.
 
     Each recording needs its matching TOML and reference-camera TIFF. The TIFF
     can sit beside the HDF5 or in the session's _bground directory. Recordings

@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 import logging
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import NAMESPACE_URL, uuid5
@@ -21,6 +22,150 @@ from .kpmoseq import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+TRAJECTORIES = {"original": "merged_keypoints_smooth", "conservative": "merged_keypoints_conservative"}
+
+
+def _supported_directory(source):
+    """Keep unversioned exports and v1. Check both a supplied link and its target."""
+    for path in (source.absolute(), source.resolve()):
+        for folder in path.parent.parts:
+            match = re.fullmatch(r"(?:_?k(?:ey)?points_)?v([0-9]+)(?:_.*)?", folder, re.I)
+            if match and match[1] != "1":
+                return False
+    return True
+
+
+def _frame_ids(h5, metadata, nframes, *, required):
+    """Never infer a trigger from a row number or a floating-point clock."""
+    for key in ("frame_id", "index/frame_id"):
+        if key in h5:
+            dataset = h5[key]
+            camera = dataset.attrs.get("camera")
+            if camera is not None and camera != metadata["reference_camera"]:
+                raise ValueError("frame_id belongs to a different reference camera.")
+            ids = dataset[...]
+            if (ids.shape != (nframes,) or ids.dtype.kind not in "iu"
+                    or (ids < 0).any() or (ids > np.iinfo(np.int64).max).any()
+                    or (ids[1:] <= ids[:-1]).any()):
+                raise ValueError("Expected one nonnegative, strictly increasing integer frame_id per frame.")
+            if "source_frame_id" in h5 and "cameras" in h5["source_frame_id"].attrs:
+                source_ids = h5["source_frame_id"]
+                cameras = list(source_ids.attrs["cameras"])
+                ref = metadata["reference_camera"]
+                if (source_ids.shape != (len(cameras), nframes) or cameras.count(ref) != 1
+                        or not np.array_equal(source_ids[cameras.index(ref)], ids)):
+                    raise ValueError("frame_id and source_frame_id disagree for the reference camera.")
+            if "source_row" in h5:
+                rows = h5["source_row"]
+                cameras = list(rows.attrs.get("cameras", []))
+                ref = metadata["reference_camera"]
+                if (rows.shape != (len(cameras), nframes) or cameras.count(ref) != 1
+                        or not np.array_equal(rows[cameras.index(ref)], np.arange(nframes))):
+                    raise ValueError("Reference source_row must preserve the original row order.")
+            return pa.array(ids, pa.int64())
+    if required or metadata.get("time_alignment", {}).get("frame_id_preserved"):
+        raise ValueError("Missing reference frame_id for the checked trajectory.")
+    return pa.nulls(nframes, type=pa.int64())
+
+
+def _alignment(metadata):
+    """Report the applied source-row offset, never the estimated lag."""
+    timing = metadata.get("time_alignment", {})
+    if timing.get("reference_camera", metadata["reference_camera"]) != metadata["reference_camera"]:
+        raise ValueError("time_alignment and merged reference cameras differ.")
+    if timing.get("reference_clock_unchanged", True) is not True or timing.get("reference_shift_ms", 0) != 0:
+        raise ValueError("The reference clock must be unchanged.")
+    cameras = timing.get("cameras", {})
+    ref = cameras.get(metadata["reference_camera"], {})
+    if ref.get("applied_offset_rows", 0) != 0 or ref.get("observation_shift_ms", 0) != 0:
+        raise ValueError("The reference camera must be unshifted.")
+    if "status" in timing and "applied" in timing and (timing["status"] == "applied") != timing["applied"]:
+        raise ValueError("Inconsistent time_alignment status and applied flag.")
+    selected = timing.get("camera") if timing.get("applied") is True else None
+    if any(q.get("applied_offset_rows", 0) != 0 for c, q in cameras.items() if c != selected):
+        raise ValueError("Unexpected applied offset on another camera.")
+    if timing.get("applied") is False:
+        return None, 0
+    if "applied" not in timing:
+        return None, None
+    if timing["applied"] is not True:
+        raise ValueError("Invalid applied flag in time_alignment.")
+    camera = timing["camera"]
+    offset = timing["cameras"][camera]["applied_offset_rows"]
+    if camera == metadata["reference_camera"] or type(offset) is not int or offset == 0:
+        raise ValueError("Invalid applied camera or source-row offset in time_alignment.")
+    return camera, offset
+
+
+def _shifted_ids(h5, camera, nframes, info):
+    """Keep the paired camera's actual trigger separate from the reference join key."""
+    if camera is None:
+        return pa.nulls(nframes, type=pa.int64())
+    if "source_frame_id" not in h5:
+        if info.get("frame_id_available"):
+            raise ValueError("Missing source_frame_id for the shifted camera.")
+        return pa.nulls(nframes, type=pa.int64())
+    dataset = h5["source_frame_id"]
+    names = list(dataset.attrs.get("cameras", []))
+    if names.count(camera) != 1 or dataset.shape != (len(names), nframes):
+        raise ValueError("Cannot identify the shifted camera in source_frame_id.")
+    ids = dataset[names.index(camera)]
+    if ids.dtype.kind not in "iu" or (ids < -1).any() or (ids > np.iinfo(np.int64).max).any():
+        raise ValueError("Invalid shifted camera source_frame_id.")
+    missing = ids == -1
+    valid = ids[~missing]
+    if (valid[1:] <= valid[:-1]).any() or info.get("withheld_rows", missing.sum()) != missing.sum():
+        raise ValueError("Inconsistent shifted camera triggers or withheld row count.")
+    expected = np.arange(nframes) + info["applied_offset_rows"]
+    if ((expected[~missing] < 0) | (expected[~missing] >= nframes)).any():
+        raise ValueError("Out-of-bounds shifted camera trigger.")
+    if "source_row" in h5:
+        rows = h5["source_row"]
+        cameras = list(rows.attrs.get("cameras", []))
+        if cameras.count(camera) != 1 or rows.shape != (len(cameras), nframes):
+            raise ValueError("Cannot identify the shifted camera in source_row.")
+        if not np.array_equal(rows[cameras.index(camera)], np.where(missing, -1, expected)):
+            raise ValueError("source_row and applied camera offset disagree.")
+    return pa.array(ids, type=pa.int64(), mask=missing)
+
+
+def _timing_columns(h5, metadata, nframes):
+    """Expose session timing in every row, without re-applying the correction."""
+    timing = metadata.get("time_alignment", {})
+    camera, offset = _alignment(metadata)
+    if timing.get("rows", nframes) != nframes:
+        raise ValueError("time_alignment and HDF5 row counts differ.")
+    info = timing["cameras"][camera] if camera is not None else {}
+    nominal = 0.0 if offset == 0 else info.get("nominal_offset_ms")
+    observed = 0.0 if offset == 0 else info.get("observation_shift_ms")
+    before, after = info.get("median_skew_ms"), info.get("median_skew_after_ms")
+    for value in (nominal, observed, before, after):
+        if value is not None and (type(value) not in (float, int) or not np.isfinite(value)):
+            raise ValueError("Invalid timing metadata in milliseconds.")
+    if offset and ((nominal is not None and nominal * offset <= 0)
+                   or (observed is not None and observed * offset >= 0)):
+        raise ValueError("The signed shifts in milliseconds disagree with the source-row offset.")
+    if offset and nominal is not None and "median_interval_ms" in timing:
+        if not np.isclose(nominal, offset * timing["median_interval_ms"], rtol=1e-6):
+            raise ValueError("Nominal offset and recorded frame period disagree.")
+
+    def repeated(value, dtype):
+        return pa.repeat(pa.scalar(value, dtype), nframes)
+
+    return {
+        "reference_camera": repeated(metadata["reference_camera"], pa.string()),
+        "time_alignment_status": repeated(timing.get("status"), pa.string()),
+        "time_alignment_reason": repeated(timing.get("reason"), pa.string()),
+        "time_shift_camera": repeated(camera, pa.string()),
+        "time_shift_rows": repeated(offset, pa.int64()),
+        "time_shift_ms": repeated(nominal, pa.float64()),
+        "observation_shift_ms": repeated(observed, pa.float64()),
+        "median_skew_before_ms": repeated(before, pa.float64()),
+        "median_skew_after_ms": repeated(after, pa.float64()),
+        "shifted_camera_frame_id": _shifted_ids(h5, camera, nframes, info),
+    }
 
 
 def _timestamps(h5, source, nframes):
@@ -59,10 +204,15 @@ def _floor_distance(h5, metadata, directory):
     return floor_mm
 
 
-def read_recording(source, *, denoise=False, cable_repair=False, denoise_pcs=None, detect_outliers=True,
+def read_recording(source, *, trajectory="original", denoise=False, cable_repair=False, denoise_pcs=None, detect_outliers=True,
                    reconstruction_confidence_factor=RECONSTRUCTION_CONFIDENCE_FACTOR,
                    kinematics=False, kinematics_confidence_threshold=CONFIDENCE_THRESHOLD):
     """Read one recording, scaling the output confidence only where the denoiser writes a reconstruction."""
+    if trajectory not in TRAJECTORIES:
+        raise ValueError("trajectory must be original or conservative.")
+    dataset = TRAJECTORIES[trajectory]
+    if not _supported_directory(Path(source)):
+        raise ValueError("Use v1 keypoint directories for versioned recordings.")
     source = Path(source).resolve()
     if cable_repair and not detect_outliers:
         raise ValueError("--cable-repair uses selective detection and cannot be combined with --no-detect-outliers.")
@@ -77,9 +227,16 @@ def read_recording(source, *, denoise=False, cable_repair=False, denoise_pcs=Non
     metadata = toml.load(metadata_path)
     logger.info("Reading keypoints and camera scores from %s", source)
     with h5py.File(source, "r") as h5:
-        xyz = h5["merged_keypoints_smooth"][...]
+        if dataset not in h5:
+            raise ValueError(f"Missing {dataset} for --trajectory {trajectory}.")
+        if trajectory == "conservative":
+            if h5[dataset].shape != h5[TRAJECTORIES["original"]].shape:
+                raise ValueError("The conservative and original trajectories must have identical shapes.")
+        xyz = h5[dataset][...]
         if xyz.ndim != 3 or not len(xyz) or xyz.shape[2] != 3 or not xyz.shape[1]:
-            raise ValueError("Expected merged_keypoints_smooth with shape (frames, landmarks, 3).")
+            raise ValueError(f"Expected {dataset} with shape (frames, landmarks, 3).")
+        ids = _frame_ids(h5, metadata, len(xyz), required=trajectory == "conservative")
+        timing = _timing_columns(h5, metadata, len(xyz))
         times = _timestamps(h5, source, len(xyz))
         floor_mm = _floor_distance(h5, metadata, source.parent)
         scores = h5["merged_keypoints_confidence"].astype(np.float32)[...]
@@ -123,7 +280,14 @@ def read_recording(source, *, denoise=False, cable_repair=False, denoise_pcs=Non
         if cable_repair and "snout" in mapping:
             scores[rejected, mapping["snout"]] = 0
 
-    columns = {TIMESTAMP_KEY: times}
+    registration = metadata.get("registration_qc", {}).get("status")
+    columns = {
+        TIMESTAMP_KEY: times,
+        "frame_id": ids,
+        "keypoint_trajectory": pa.repeat(pa.scalar(trajectory, pa.string()), len(times)),
+        "registration_status": pa.repeat(pa.scalar(registration, pa.string()), len(times)),
+        **timing,
+    }
     for part, index in sorted(mapping.items()):
         for axis, values in zip("xyz", xyz[:, index].T):
             columns[COORDINATE_TEMPLATE.format(part=part, axis=axis)] = pa.array(values, pa.float32())
@@ -161,7 +325,7 @@ def read_recording(source, *, denoise=False, cable_repair=False, denoise_pcs=Non
     return pa.table(columns, metadata=schema_metadata or None)
 
 
-def merge_keypoints(sources, output, *, denoise=False, cable_repair=False, denoise_pcs=None, detect_outliers=True,
+def merge_keypoints(sources, output, *, trajectory="original", denoise=False, cable_repair=False, denoise_pcs=None, detect_outliers=True,
                     reconstruction_confidence_factor=RECONSTRUCTION_CONFIDENCE_FACTOR,
                     kinematics=False, kinematics_confidence_threshold=CONFIDENCE_THRESHOLD):
     """Write one row per input frame, processing one recording at a time."""
@@ -169,11 +333,14 @@ def merge_keypoints(sources, output, *, denoise=False, cable_repair=False, denoi
     for source in map(Path, sources):
         if source.is_dir():
             logger.info("Searching %s recursively for merged_keypoints.h5", source.resolve())
-            matches = [path for path in source.rglob("merged_keypoints.h5") if path.is_file()]
+            matches = [path for path in source.rglob("merged_keypoints.h5")
+                       if _supported_directory(path) and path.is_file()]
             if not matches:
                 raise ValueError(f"No merged_keypoints.h5 files found under {source}.")
             files.update(path.resolve() for path in matches)
         else:
+            if not _supported_directory(source):
+                raise ValueError(f"{source}: Use v1 keypoint directories for versioned recordings.")
             files.add(source.resolve())
     if not files:
         raise ValueError("Provide at least one HDF5 file or recording directory.")
@@ -195,7 +362,8 @@ def merge_keypoints(sources, output, *, denoise=False, cable_repair=False, denoi
                 start = monotonic()
                 logger.info("Processing recording %d/%d: %s", index, len(recordings), source)
                 try:
-                    table = read_recording(source, denoise=denoise, cable_repair=cable_repair,
+                    table = read_recording(source, trajectory=trajectory,
+                                           denoise=denoise, cable_repair=cable_repair,
                                            denoise_pcs=denoise_pcs, detect_outliers=detect_outliers,
                                            kinematics=kinematics,
                                            reconstruction_confidence_factor=reconstruction_confidence_factor,

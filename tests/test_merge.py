@@ -59,6 +59,198 @@ class MergeTests(unittest.TestCase):
     def merge(self, *sources):
         return CliRunner().invoke(merge_cli, [*map(str, sources), "-o", str(self.output)])
 
+    def paired(self, name="paired"):
+        source = self.recording(name, ["ear", "hip"])
+        ids = np.r_[np.arange(6), np.arange(8, 14)] + 2**35
+        with h5py.File(source, "r+") as h5:
+            conservative = h5["merged_keypoints_smooth"][...]
+            conservative[3, 0, 2] += 2
+            h5["merged_keypoints_conservative"] = conservative
+            h5["frame_id"] = ids
+            h5["frame_id"].attrs["camera"] = "ref"
+            h5["source_frame_id"] = np.stack([np.r_[ids[4:], [-1] * 4], ids])
+            h5["source_frame_id"].attrs["cameras"] = ["other", "ref"]
+        with source.with_suffix(".toml").open("a") as stream:
+            toml.dump({
+                "time_alignment": {"reference_camera": "ref", "applied": True, "camera": "other",
+                                   "status": "applied", "frame_id_preserved": True,
+                                   "cameras": {"other": {"applied_offset_rows": 4}}},
+                "registration_qc": {"status": "pass"},
+            }, stream)
+        return source, ids
+
+    def test_select_paired_trajectory_preserves_gapped_reference_ids(self):
+        source, ids = self.paired()
+        result = self.merge(source)
+        self.assertEqual(result.exit_code, 0, result.output)
+        original = pd.read_parquet(self.output)
+        self.output = self.root / "conservative.parquet"
+        result = self.merge("--trajectory", "conservative", source)
+        self.assertEqual(result.exit_code, 0, result.output)
+        corrected = pd.read_parquet(self.output)
+        self.assertEqual(original.frame_id.dtype, np.int64)
+        np.testing.assert_array_equal(original.frame_id, ids)
+        self.assertTrue(original.keypoint_trajectory.eq("original").all())
+        self.assertTrue(corrected.keypoint_trajectory.eq("conservative").all())
+        self.assertEqual(original.ear_z_mm[3], 5.)
+        self.assertEqual(corrected.ear_z_mm[3], 3.)
+        self.assertTrue(corrected.time_shift_camera.eq("other").all())
+        self.assertTrue(corrected.time_shift_rows.eq(4).all())
+        self.assertTrue(corrected.reference_camera.eq("ref").all())
+        self.assertTrue(corrected.time_shift_ms.isna().all())
+        self.assertTrue(corrected.observation_shift_ms.isna().all())
+        np.testing.assert_array_equal(corrected.shifted_camera_frame_id[:8], ids[4:])
+        self.assertTrue(corrected.shifted_camera_frame_id[8:].isna().all())
+        self.assertTrue(corrected.registration_status.eq("pass").all())
+        self.assertTrue(corrected.time_alignment_status.eq("applied").all())
+        original.loc[3, "ear_z_mm"] = 3.
+        pd.testing.assert_frame_equal(original.drop(columns="keypoint_trajectory"),
+                                      corrected.drop(columns="keypoint_trajectory"))
+        keys, *_ = _prepare_recordings(self.output, bodyparts=("ear", "hip"), stride=1,
+                                       min_segment_frames=5, skip_start_seconds=0)
+        pd.testing.assert_frame_equal(keys, corrected[["session_uuid", "timestamp"]])
+
+    def test_legacy_rows_have_null_ids_and_no_silent_fallback(self):
+        source, ids = self.paired("a")
+        legacy = self.recording("b", ["ear", "hip"])
+        result = self.merge(source, legacy)
+        self.assertEqual(result.exit_code, 0, result.output)
+        data = pq.read_table(self.output)
+        self.assertEqual(data["frame_id"].to_pylist(), [*ids, *[None]*12])
+        self.assertEqual(data["time_shift_rows"].null_count, 12)
+        self.assertEqual(data["time_shift_ms"].null_count, 24)
+        self.assertEqual(data["shifted_camera_frame_id"].to_pylist(), [*ids[4:], *[None]*16])
+        self.output = self.root / "mixed.parquet"
+        result = self.merge("--trajectory", "conservative", source, legacy)
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("merged_keypoints_conservative", result.output)
+        self.assertFalse(self.output.exists())
+
+    def test_no_shift_and_nested_frame_ids(self):
+        source = self.recording("a", ["ear", "hip"])
+        with h5py.File(source, "r+") as h5:
+            h5["index/frame_id"] = np.arange(12, dtype=np.uint64) + 11
+        with source.with_suffix(".toml").open("a") as stream:
+            toml.dump({"time_alignment": {"applied": False, "status": "declined"}}, stream)
+        result = self.merge(source)
+        self.assertEqual(result.exit_code, 0, result.output)
+        frames = pd.read_parquet(self.output)
+        np.testing.assert_array_equal(frames.frame_id, np.arange(12) + 11)
+        self.assertTrue(frames.time_shift_camera.isna().all())
+        self.assertTrue(frames.time_shift_rows.eq(0).all())
+        self.assertTrue(frames.time_shift_ms.eq(0).all())
+        self.assertTrue(frames.observation_shift_ms.eq(0).all())
+        self.assertTrue(frames.median_skew_after_ms.isna().all())
+        self.assertTrue(frames.shifted_camera_frame_id.isna().all())
+        self.assertTrue(frames.time_alignment_status.eq("declined").all())
+
+    def test_milliseconds_are_signed_and_camera_triggers_remain_separate(self):
+        for shift in (4, -4):
+            with self.subTest(shift=shift):
+                source, ids = self.paired(f"shift{shift}")
+                meta = toml.load(source.with_suffix(".toml"))
+                timing = meta["time_alignment"]
+                timing.update(reference_shift_ms=0, reference_clock_unchanged=True,
+                              median_interval_ms=10.02, rows=len(ids))
+                timing["cameras"]["other"].update(
+                    applied_offset_rows=shift, nominal_offset_ms=shift * 10.02,
+                    observation_shift_ms=-shift * 10.01, median_skew_ms=1.2 - shift * 10.01,
+                    median_skew_after_ms=1.2, withheld_rows=abs(shift) + 1)
+                source.with_suffix(".toml").write_text(toml.dumps(meta))
+                rows = np.arange(len(ids))
+                orig = rows + shift
+                missing = (orig < 0) | (orig >= len(ids)) | (rows == 5)
+                triggers = ids + 2**54
+                with h5py.File(source, "r+") as h5:
+                    h5["source_frame_id"][0] = np.where(missing, -1, triggers[orig.clip(0, len(ids) - 1)])
+                    h5["source_row"] = np.stack([rows, np.where(missing, -1, orig)])
+                    h5["source_row"].attrs["cameras"] = ["ref", "other"]
+                self.output = self.root / f"shift{shift}.parquet"
+                result = self.merge(source)
+                self.assertEqual(result.exit_code, 0, result.output)
+                table = pq.read_table(self.output)
+                self.assertEqual(table["frame_id"].to_pylist(), ids.tolist())
+                self.assertEqual(table["shifted_camera_frame_id"].to_pylist(),
+                                 [None if bad else int(triggers[r]) for bad, r in zip(missing, orig)])
+                self.assertEqual(table["time_shift_ms"].to_pylist(), [10.02 * shift] * len(ids))
+                self.assertEqual(table["observation_shift_ms"].to_pylist(), [-10.01 * shift] * len(ids))
+                self.assertEqual(table["median_skew_before_ms"][0].as_py(), 1.2 - 10.01 * shift)
+                self.assertEqual(table["median_skew_after_ms"][0].as_py(), 1.2)
+
+    def test_inconsistent_timing_fails_before_publication(self):
+        source, _ = self.paired()
+        metadata = source.with_suffix(".toml")
+        original = metadata.read_text()
+        for root, camera, message in (
+            ({"reference_shift_ms": 40}, {}, "reference clock"),
+            ({"reference_clock_unchanged": False}, {}, "reference clock"),
+            ({"status": "declined"}, {}, "applied flag"),
+            ({"rows": 9}, {}, "row counts"),
+            ({}, {"observation_shift_ms": 40}, "signed shifts"),
+            ({}, {"median_skew_after_ms": float("inf")}, "milliseconds"),
+            ({"median_interval_ms": 10.0}, {"nominal_offset_ms": 50}, "frame period"),
+            ({}, {"withheld_rows": 0}, "withheld row count"),
+        ):
+            with self.subTest(message=message):
+                meta = toml.loads(original)
+                meta["time_alignment"].update(root)
+                meta["time_alignment"]["cameras"]["other"].update(camera)
+                metadata.write_text(toml.dumps(meta))
+                self.assertIn(message, self.merge(source).output)
+                self.assertFalse(self.output.exists())
+        metadata.write_text(original)
+        with h5py.File(source, "r+") as h5:
+            h5["source_row"] = np.stack([np.arange(12) + 1, np.arange(12)])
+            h5["source_row"].attrs["cameras"] = ["ref", "other"]
+        self.assertIn("Reference source_row", self.merge(source).output)
+        self.assertFalse(self.output.exists())
+        with h5py.File(source, "r+") as h5:
+            h5["source_row"][0] = np.arange(12)
+        self.assertIn("source_row and applied camera offset disagree", self.merge(source).output)
+        self.assertFalse(self.output.exists())
+
+    def test_invalid_frame_ids_and_camera_are_rejected(self):
+        source, ids = self.paired()
+        with h5py.File(source, "r+") as h5:
+            del h5["frame_id"]
+        for values in (None, ids[:-1], ids.astype(float), ids[:, None], ids[::-1],
+                       ids - ids[-1], np.zeros(12, int), ids + 1, np.arange(12, dtype=np.uint64) + 2**63):
+            with self.subTest(values=values):
+                with h5py.File(source, "r+") as h5:
+                    if "frame_id" in h5:
+                        del h5["frame_id"]
+                    if values is not None:
+                        h5["frame_id"] = values
+                result = self.merge("--trajectory", "conservative", source)
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertIn("frame_id", result.output)
+                self.assertFalse(self.output.exists())
+        with h5py.File(source, "r+") as h5:
+            del h5["frame_id"]
+            h5["frame_id"] = ids
+            h5["frame_id"].attrs["camera"] = "other"
+        self.assertIn("different reference camera", self.merge(source).output)
+
+    def test_shape_mismatch_is_only_an_error_for_selected_trajectory(self):
+        source, _ = self.paired()
+        with h5py.File(source, "r+") as h5:
+            del h5["merged_keypoints_conservative"]
+            h5["merged_keypoints_conservative"] = np.zeros((11, 2, 3))
+        self.assertIn("identical shapes", self.merge("--trajectory", "conservative", source).output)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.merge(source).exit_code, 0)
+
+    def test_only_v1_in_versioned_directories(self):
+        good = self.recording("_kpoints_v1_3d", ["ear", "hip"])
+        for name in ("v0", "_kpoints_v0_3d", "_keypoints_v0"):
+            old = self.root / name / "merged_keypoints.h5"
+            old.parent.mkdir()
+            old.touch()
+            self.assertIn("Use v1", self.merge(old).output)
+        result = self.merge(self.root)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(pd.read_parquet(self.output).source_file.unique().tolist(), [str(good)])
+
     def test_default_output_in_working_directory(self):
         source = self.recording("a", ["ear", "hip"])
         runner = CliRunner()
