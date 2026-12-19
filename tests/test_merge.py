@@ -3,11 +3,13 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from click.testing import CliRunner
 import h5py
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import tifffile
 import toml
@@ -16,6 +18,7 @@ from markolab_segment.cli import merge_cli
 from markolab_segment.cable_repair import repair_cable_pose
 from markolab_segment.denoise import denoise_pose, reconstruct_pose
 from markolab_segment.kpmoseq import ANTERIOR, BODY_PARTS, POSTERIOR, _prepare_recordings
+from markolab_segment.merge import merge_keypoints
 
 
 class MergeTests(unittest.TestCase):
@@ -125,6 +128,89 @@ class MergeTests(unittest.TestCase):
         self.assertNotEqual(result.exit_code, 0)
         self.assertIn("merged_keypoints_conservative", result.output)
         self.assertFalse(self.output.exists())
+
+    def test_registration_decisions_survive_both_trajectory_exports(self):
+        issues = ["offset 30 mm", "median error 43.5 px, 30.2 mm"]
+        cases = [
+            ("a", {"status": "pass", "transform_source": "session_fit", "refit_attempted": False}),
+            ("b", {"status": "pass", "transform_source": "supplied", "refit_attempted": False,
+                   "supplied_file": "/source dir/kept rig.toml", "supplied_issues": []}),
+            ("c", {"status": "pass", "transform_source": "session_fit", "refit_attempted": True,
+                   "supplied_file": r"C:\input\rejected.toml", "supplied_issues": issues}),
+        ]
+        sources = []
+        for name, qc in cases:
+            source, ids = self.paired(name)
+            sidecar = source.with_suffix(".toml")
+            meta = toml.load(sidecar)
+            meta["registration_qc"] = qc
+            sidecar.write_text(toml.dumps(meta))
+            sources.append(source)
+        snapshots = {p: p.read_bytes() for s in sources for p in (s, s.with_suffix(".toml"))}
+        for trajectory in ("original", "conservative"):
+            with self.subTest(trajectory=trajectory):
+                self.output = self.root / f"{trajectory}.parquet"
+                result = self.merge("--trajectory", trajectory, *sources)
+                self.assertEqual(result.exit_code, 0, result.output)
+                table = pq.read_table(self.output)
+                self.assertEqual(table["registration_refit_attempted"].type, pa.bool_())
+                self.assertEqual(table["registration_supplied_issues"].type, pa.list_(pa.string()))
+                for column, values in (
+                    ("registration_status", ["pass"] * 3),
+                    ("registration_transform_source", ["session_fit", "supplied", "session_fit"]),
+                    ("registration_refit_attempted", [False, False, True]),
+                    ("registration_supplied_file", [None, "kept rig.toml", "rejected.toml"]),
+                    ("registration_supplied_issues", [None, [], issues]),
+                ):
+                    self.assertEqual(table[column].to_pylist(), [v for v in values for _ in ids])
+                np.testing.assert_array_equal(table["frame_id"].to_numpy(), np.tile(ids, 3))
+                keys, *_ = _prepare_recordings(self.output, bodyparts=("ear", "hip"), stride=1,
+                                               min_segment_frames=5, skip_start_seconds=0)
+                self.assertEqual(len(keys), 3 * len(ids))
+        for path, content in snapshots.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_legacy_registration_fields_are_nullable_in_mixed_exports(self):
+        legacy = self.recording("a", ["ear", "hip"])
+        partial, ids = self.paired("b")
+        current, _ = self.paired("c")
+        for source, additions in (
+            (partial, {"transform_source": "session_fit"}),
+            (current, {"transform_source": "supplied", "refit_attempted": False,
+                       "supplied_file": "rig.toml"}),
+        ):
+            sidecar = source.with_suffix(".toml")
+            meta = toml.load(sidecar)
+            meta["registration_qc"].update(additions)
+            sidecar.write_text(toml.dumps(meta))
+        result = self.merge(legacy, partial, current)
+        self.assertEqual(result.exit_code, 0, result.output)
+        table = pq.read_table(self.output)
+        n = len(ids)
+        self.assertEqual(table["registration_status"].to_pylist(), [None]*n + ["pass"]*(2*n))
+        self.assertEqual(table["registration_transform_source"].to_pylist(),
+                         [None]*n + ["session_fit"]*n + ["supplied"]*n)
+        self.assertEqual(table["registration_refit_attempted"].to_pylist(), [None]*(2*n) + [False]*n)
+        self.assertEqual(table["registration_supplied_file"].to_pylist(), [None]*(2*n) + ["rig.toml"]*n)
+        self.assertEqual(table["registration_supplied_issues"].null_count, 3*n)
+        self.assertEqual(table["registration_supplied_issues"].type, pa.list_(pa.string()))
+
+    def test_malformed_registration_provenance_does_not_publish_partial_output(self):
+        first, _ = self.paired("a")
+        source, _ = self.paired("b")
+        sidecar = source.with_suffix(".toml")
+        meta = toml.load(sidecar)
+        for bad in ("invalid", {"transform_source": 3}, {"refit_attempted": "false"},
+                    {"supplied_file": 3}, {"supplied_issues": "bad"}, {"supplied_issues": [1]},
+                    {"transform_source": "supplied", "refit_attempted": True},
+                    {"refit_attempted": False, "supplied_issues": ["bad transform"]}):
+            with self.subTest(bad=bad):
+                meta["registration_qc"] = bad
+                sidecar.write_text(toml.dumps(meta))
+                result = self.merge(first, source)
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertIn("registration_qc", result.output)
+                self.assertFalse(self.output.exists())
 
     def test_no_shift_and_nested_frame_ids(self):
         source = self.recording("a", ["ear", "hip"])
@@ -313,6 +399,93 @@ class MergeTests(unittest.TestCase):
         self.assertIn(str(second), result.output)
         self.assertIn("timestamp", result.output)
         self.assertFalse(self.output.exists())
+        self.assertEqual(self.merge(first).exit_code, 0)
+        old = self.output.read_bytes()
+        result = self.merge(first, second, "--overwrite")
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("timestamp", result.output)
+        self.assertEqual(self.output.read_bytes(), old)
+
+    def test_overwrite_requires_opt_in_and_publishes_a_complete_new_file(self):
+        source, ids = self.paired()
+        self.assertEqual(self.merge(source).exit_code, 0)
+        old = self.output.read_bytes()
+        rejected = self.merge(source, "--trajectory", "conservative")
+        self.assertNotEqual(rejected.exit_code, 0)
+        self.assertIn("--overwrite", rejected.output)
+        self.assertEqual(self.output.read_bytes(), old)
+        replace = Path.replace
+        published = []
+
+        def publish(staged, target):
+            self.assertEqual(target, self.output)
+            self.assertEqual(staged.parent.parent, self.output.parent)
+            self.assertEqual(target.read_bytes(), old)
+            self.assertEqual(pq.read_metadata(staged).num_rows, len(ids))
+            published.append(target)
+            return replace(staged, target)
+
+        with patch.object(Path, "replace", publish):
+            result = self.merge(source, "--trajectory", "conservative", "--overwrite")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(published, [self.output])
+        data = pq.read_table(self.output)
+        self.assertEqual(data["keypoint_trajectory"].to_pylist(), ["conservative"] * len(ids))
+        np.testing.assert_array_equal(data["frame_id"].to_numpy(), ids)
+
+    def test_overwrite_can_create_a_new_file_and_python_default_is_exclusive(self):
+        source, _ = self.paired()
+        self.output = self.root / "new dir" / "out.pq"
+        self.assertEqual(self.merge(source, "--overwrite").exit_code, 0)
+        with self.assertRaises(FileExistsError):
+            merge_keypoints([source], self.output)
+        with self.assertRaisesRegex(TypeError, "boolean"):
+            merge_keypoints([source], self.output, overwrite="false")
+        self.assertEqual(merge_keypoints([source], self.output, overwrite=True), self.output)
+
+    def test_overwrite_preserves_output_on_footer_or_rename_failure(self):
+        source, _ = self.paired()
+        self.output.write_bytes(b"previous output")
+        original_files = set(self.root.iterdir())
+        with patch("markolab_segment.merge.read_metadata") as footer:
+            footer.return_value.num_rows = 1
+            result = self.merge(source, "--overwrite")
+            self.assertNotEqual(result.exit_code, 0)
+            self.assertIn("Incomplete staged Parquet", result.output)
+        self.assertEqual(self.output.read_bytes(), b"previous output")
+        with patch.object(Path, "replace", side_effect=OSError("rename failed")):
+            result = self.merge(source, "--overwrite")
+            self.assertNotEqual(result.exit_code, 0)
+            self.assertIn("rename failed", result.output)
+        self.assertEqual(self.output.read_bytes(), b"previous output")
+        self.assertEqual(set(self.root.iterdir()), original_files)
+
+    def test_overwrite_protects_recordings_and_sidecars(self):
+        source, _ = self.paired()
+        avi = source.parent.parent / "ref.avi"
+        avi.write_bytes(b"video")
+        for target in (source, source.with_suffix(".toml"), avi):
+            with self.subTest(target=target):
+                self.output = target
+                before = target.read_bytes()
+                result = self.merge(source, "--overwrite")
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertIn(".parquet", result.output)
+                self.assertEqual(target.read_bytes(), before)
+        self.output = source.rename(source.with_suffix(".parquet"))
+        self.assertIn("also a source", self.merge(self.output, "--overwrite").output)
+
+    def test_overwrite_refuses_symlink(self):
+        source, _ = self.paired()
+        try:
+            self.output.symlink_to(source)
+        except OSError as exc:
+            self.skipTest(f"Symlink support unavailable: {exc}")
+        old = source.read_bytes()
+        result = self.merge(source, "--overwrite")
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertTrue(self.output.is_symlink())
+        self.assertEqual(source.read_bytes(), old)
 
     def test_all_frame_reconstruction_scales_scores_and_preserves_camera_scores(self):
         parts = ["left_ear", *POSTERIOR, *ANTERIOR]

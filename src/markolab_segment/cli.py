@@ -80,7 +80,10 @@ logger = logging.getLogger(__package__)
               show_default=True, help="Minimum output confidence for each landmark contributing to a measure.")
 @click.option("-o", "--output", default="_kpms/kinematics_dataframe.parquet", show_default=True,
               type=click.Path(dir_okay=False, path_type=Path),
-              help="New frame-level Parquet file for markolab-segment-train-kpms, relative to the working directory.")
+              help="Frame-level Parquet file for markolab-segment-train-kpms, relative to the working directory.")
+@click.option("--overwrite", is_flag=True,
+              help="Replace the selected .parquet or .pq file atomically after a successful merge. "
+                   "By default an existing file is left intact and the command fails.")
 @click.option("--verbose/--no-verbose", default=True, help="Include debug details alongside merge progress.")
 def merge_cli(sources, verbose, **options):
     """Merge 3D keypoint HDF5 files into one Parquet file.
@@ -97,6 +100,12 @@ def merge_cli(sources, verbose, **options):
     are camera minus reference. shifted_camera_frame_id is the source trigger
     when available. Use frame_id for reference joins. No extra shift is made.
     Use separate output files for the original and conservative trajectories.
+
+    Both trajectories retain registration_status and registration_transform_source
+    from the merged TOML. For a session_fit, registration_refit_attempted is true
+    when depth-keys rejected a supplied transform. registration_supplied_file is
+    the basename and registration_supplied_issues lists the rejection reasons.
+    Missing fields in older recordings remain null.
 
     Each recording needs its matching TOML and reference-camera TIFF. The TIFF
     can sit beside the HDF5 or in the session's _bground directory. Recordings

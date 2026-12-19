@@ -12,7 +12,7 @@ import h5py
 import numpy as np
 import pandas as pd
 import pyarrow as pa
-from pyarrow.parquet import ParquetWriter
+from pyarrow.parquet import ParquetWriter, read_metadata
 import tifffile
 import toml
 
@@ -168,6 +168,43 @@ def _timing_columns(h5, metadata, nframes):
     }
 
 
+def _registration_columns(metadata, nframes):
+    """Preserve the decision for this merge, including an unknown legacy refit flag."""
+    qc = metadata.get("registration_qc", {})
+    if not isinstance(qc, dict):
+        raise ValueError("Expected a registration_qc table.")
+    source = qc.get("transform_source")
+    refit = qc.get("refit_attempted")
+    filename = qc.get("supplied_file")
+    issues = qc.get("supplied_issues")
+    if source is not None and not isinstance(source, str):
+        raise ValueError("Expected a string for registration_qc.transform_source.")
+    if refit is not None and not isinstance(refit, bool):
+        raise ValueError("Expected a boolean for registration_qc.refit_attempted.")
+    if filename is not None:
+        if not isinstance(filename, str):
+            raise ValueError("Expected a string for registration_qc.supplied_file.")
+        # The calibration may have been saved on a different operating system.
+        filename = re.split(r"[/\\]", filename)[-1]
+    if issues is not None and (not isinstance(issues, list)
+                               or not all(isinstance(issue, str) for issue in issues)):
+        raise ValueError("Expected a list of strings for registration_qc.supplied_issues.")
+    if (source == "supplied" and (refit or issues)) or (refit is False and issues):
+        raise ValueError("Inconsistent registration_qc source, refit flag or rejection reasons.")
+
+    def repeated(value, dtype):
+        return pa.repeat(pa.scalar(value, dtype), nframes)
+
+    # Explicit types keep schemas identical when the first recording lacks QC.
+    return {
+        "registration_status": repeated(qc.get("status"), pa.string()),
+        "registration_transform_source": repeated(source, pa.string()),
+        "registration_refit_attempted": repeated(refit, pa.bool_()),
+        "registration_supplied_file": repeated(filename, pa.string()),
+        "registration_supplied_issues": repeated(issues, pa.list_(pa.string())),
+    }
+
+
 def _timestamps(h5, source, nframes):
     for key in ("device_timestamp_ref", "index/device_timestamp_ref"):
         if key in h5:
@@ -280,12 +317,11 @@ def read_recording(source, *, trajectory="original", denoise=False, cable_repair
         if cable_repair and "snout" in mapping:
             scores[rejected, mapping["snout"]] = 0
 
-    registration = metadata.get("registration_qc", {}).get("status")
     columns = {
         TIMESTAMP_KEY: times,
         "frame_id": ids,
         "keypoint_trajectory": pa.repeat(pa.scalar(trajectory, pa.string()), len(times)),
-        "registration_status": pa.repeat(pa.scalar(registration, pa.string()), len(times)),
+        **_registration_columns(metadata, len(times)),
         **timing,
     }
     for part, index in sorted(mapping.items()):
@@ -327,8 +363,10 @@ def read_recording(source, *, trajectory="original", denoise=False, cable_repair
 
 def merge_keypoints(sources, output, *, trajectory="original", denoise=False, cable_repair=False, denoise_pcs=None, detect_outliers=True,
                     reconstruction_confidence_factor=RECONSTRUCTION_CONFIDENCE_FACTOR,
-                    kinematics=False, kinematics_confidence_threshold=CONFIDENCE_THRESHOLD):
-    """Write one row per input frame, processing one recording at a time."""
+                    kinematics=False, kinematics_confidence_threshold=CONFIDENCE_THRESHOLD, overwrite=False):
+    """Write one row per input frame. Opt in to atomic replacement with overwrite=True."""
+    if not isinstance(overwrite, bool):
+        raise TypeError("overwrite must be a boolean.")
     files = set()
     for source in map(Path, sources):
         if source.is_dir():
@@ -349,8 +387,15 @@ def merge_keypoints(sources, output, *, trajectory="original", denoise=False, ca
     for source in recordings:
         logger.info("Input file: %s", source)
     output = Path(output)
-    if output.exists():
-        raise FileExistsError(f"Output already exists: {output}")
+    if overwrite:
+        if output.suffix.lower() not in {".parquet", ".pq"}:
+            raise ValueError("--overwrite requires a .parquet or .pq output file.")
+        if output.is_symlink() or (output.exists() and not output.is_file()):
+            raise ValueError(f"Refusing to replace a link or non-regular file: {output}")
+        if output.resolve() in files:
+            raise ValueError(f"Output is also a source recording: {output}")
+    elif output.exists():
+        raise FileExistsError(f"Output already exists: {output}. Use --overwrite to replace it.")
     logger.info("Preparing Parquet output %s", output.absolute())
     output.parent.mkdir(parents=True, exist_ok=True)
     total_rows = 0
@@ -379,6 +424,13 @@ def merge_keypoints(sources, output, *, trajectory="original", denoise=False, ca
                 total_rows += table.num_rows
                 logger.info("Finished recording %d/%d in %.1f seconds", index, len(recordings), monotonic() - start)
         logger.debug("Publishing completed Parquet file to %s", output.absolute())
-        output.hardlink_to(staged)
+        if overwrite:
+            # The writer has closed. Verify its footer before the single same-filesystem rename.
+            if read_metadata(staged).num_rows != total_rows:
+                raise ValueError("Incomplete staged Parquet file. Output was not replaced.")
+            staged.replace(output)
+        else:
+            # Remain exclusive even if another writer created the path during the merge.
+            output.hardlink_to(staged)
     logger.info("Saved %d rows from %d recordings to %s", total_rows, len(recordings), output.absolute())
     return output
