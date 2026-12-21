@@ -25,7 +25,8 @@ class ModelSelectionTests(unittest.TestCase):
         self.data, self.metadata, self.pca = {}, {}, object()
 
     def fit(self, **options):
-        return km._fit_models(self.kpms, self.project, {}, self.data, self.metadata, self.pca,
+        config = {"ar_hypparams": {"latent_dim": 7}}
+        return km._fit_models(self.kpms, self.project, config, self.data, self.metadata, self.pca,
                               training_frames=1234, **options)
 
     def test_gpu_peaks_are_saved_before_model_selection(self):
@@ -33,7 +34,7 @@ class ModelSelectionTests(unittest.TestCase):
         device.memory_stats.side_effect = [
             {"peak_bytes_in_use": gib * 2**30} for gib in (2, 3, 3, 4)
         ]
-        self.data["Y"] = Mock()
+        self.data["Y"] = Mock(dtype=np.dtype("float64"))
         self.data["Y"].devices.return_value = [device]
         report = self.project / "gpu_memory.csv"
 
@@ -45,11 +46,14 @@ class ModelSelectionTests(unittest.TestCase):
 
         self.kpms.expected_marginal_likelihoods.side_effect = score_models
         with patch.object(km, "_fit_model", return_value={}), patch.object(km, "_plot_eml_scores"):
-            self.fit(num_models=3)
+            self.fit(num_models=3, parallel=False)
         rows = pd.read_csv(report)
         self.assertEqual(rows.stage.iloc[-1], "model selection")
         self.assertEqual(rows.process_peak_gib.iloc[-1], 4)
         self.assertTrue((rows.training_frames == 1234).all())
+        self.assertTrue((rows.latent_dim == 7).all())
+        self.assertTrue((rows.jax_precision == "float64").all())
+        self.assertFalse(rows.parallel_message_passing.any())
 
     def test_distinct_seeds_shared_inputs_and_eml_winner(self):
         with patch.object(km, "_fit_model", return_value={}) as fit, patch.object(km, "_plot_eml_scores"):

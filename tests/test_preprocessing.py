@@ -193,6 +193,40 @@ class PreprocessingTests(unittest.TestCase):
                 self.assertAlmostEqual(recipe["fps"], fps)
                 self.assertEqual(recipe["stride"], 2)
 
+    def test_scan_saves_cumulative_gpu_peaks_after_each_candidate(self):
+        from matplotlib.figure import Figure
+
+        device = Mock(platform="gpu")
+        device.memory_stats.side_effect = [{"peak_bytes_in_use": n * 2**30} for n in (2, 3, 4)]
+        data = {"Y": Mock(dtype=np.dtype("float32"))}
+        data["Y"].devices.return_value = [device]
+        prepared = (None, {}, {"clip": np.zeros((123, 4, 3))}, km.BODY_PARTS, None, {}, {}, 100.)
+        config = {**self.kpms.load_config.return_value, "cen_hypparams": {"sigmasq_loc": 1.},
+                  "error_estimator": {"slope": -1., "intercept": .5}}
+        figure = Figure()
+        figure.subplots(1, 2)
+        self.kpms.plot_kappa_scan.return_value = figure, [5, 10]
+        with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
+            km, "_prepare_recordings", return_value=prepared,
+        ), patch.object(km, "_prepare_model", return_value=(config, data, {}, None)) as prepare, patch.object(
+            km, "_fit_model", side_effect=[{}, RuntimeError("interrupted"), {}, {}],
+        ):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                km.scan_kappa(self.source, kappas=[100, 200], latent_dim=8)
+            partial = pd.read_csv(prepare.call_args.args[1] / "gpu_memory.csv")
+            self.assertEqual(partial.stage.tolist(), ["kappa-100.0"])
+            self.assertEqual(partial.process_peak_gib.tolist(), [2])
+            with self.assertLogs(km.logger, "INFO") as log:
+                run = km.scan_kappa(self.source, kappas=[100, 200], latent_dim=8)
+        rows = pd.read_csv(run / "gpu_memory.csv")
+        self.assertEqual(rows.stage.tolist(), ["kappa-100.0", "kappa-200.0"])
+        self.assertEqual(rows.process_peak_gib.tolist(), [3, 4])
+        self.assertTrue((rows.training_frames == 123).all())
+        self.assertTrue((rows.latent_dim == 8).all())
+        self.assertTrue((rows.jax_precision == "float32").all())
+        self.assertTrue(rows.parallel_message_passing.all())
+        self.assertIn("--reference-peak 123 4.000 --reference-latent-dim 8", "\n".join(log.output))
+
     def test_scan_reports_seconds_from_timestamps_or_explicit_fps(self):
         from matplotlib.figure import Figure
 

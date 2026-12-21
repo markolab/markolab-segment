@@ -698,7 +698,7 @@ def estimate_fit_size(source, *, fps=None, stride=tuple(range(1, 6)), latent_dim
     return "\n".join(report)
 
 
-def _log_gpu_peak(data, frames, stage, reference_flag=None, *, report_path=None):
+def _log_gpu_peak(data, frames, stage, reference_flag=None, *, report_path=None, latent_dim=None, parallel=None):
     """Report JAX's process-wide high-water mark on backends that expose it."""
     for device in getattr(data.get("Y"), "devices", lambda: ())():
         if device.platform == "gpu":
@@ -711,13 +711,18 @@ def _log_gpu_peak(data, frames, stage, reference_flag=None, *, report_path=None)
                 peak_gib = peak / 2**30
                 logger.info("Process peak JAX allocation on %s through %s: %.3f GiB", device, stage, peak_gib)
                 if reference_flag:
-                    logger.info("For a comparable run use %s %d %.3f", reference_flag, frames, peak_gib)
+                    dimension = f" --reference-latent-dim {latent_dim}" if latent_dim is not None else ""
+                    logger.info("For a comparable run use %s %d %.3f%s", reference_flag, frames, peak_gib, dimension)
                 if report_path is not None:
+                    # Keypoint-MoSeq defaults to parallel message passing on GPU.
+                    row = dict(stage=stage, training_frames=frames, latent_dim=latent_dim,
+                               jax_precision=data["Y"].dtype.name, parallel_message_passing=parallel is not False,
+                               device=str(device), process_peak_gib=f"{peak_gib:.3f}")
                     with report_path.open("a", newline="") as stream:
-                        writer = csv.writer(stream)
+                        writer = csv.DictWriter(stream, fieldnames=row.keys())
                         if stream.tell() == 0:
-                            writer.writerow(("stage", "training_frames", "device", "process_peak_gib"))
-                        writer.writerow((stage, frames, str(device), f"{peak_gib:.3f}"))
+                            writer.writeheader()
+                        writer.writerow(row)
 
 
 def _save_pca_scree(pca, project):
@@ -1143,11 +1148,12 @@ def _fit_models(kpms, project, config, data, metadata, pca, *, training_frames,
     """Fit seeds on identical data/PCA, then select one completed model by EML."""
     if num_models < 1 or not 0 <= seed <= seed + num_models - 1 < 2**32:
         raise ValueError("Provide a positive model count and seeds between 0 and 2**32 - 1.")
-    report_path = project / "gpu_memory.csv"
+    report = dict(report_path=project / "gpu_memory.csv", latent_dim=config["ar_hypparams"]["latent_dim"],
+                  parallel=options.get("parallel"))
     if num_models == 1:
         model = _fit_model(kpms, project, config, data, metadata, pca,
                            model_name="model", seed=seed, **options)
-        _log_gpu_peak(data, training_frames, "fitting", "--reference-peak", report_path=report_path)
+        _log_gpu_peak(data, training_frames, "fitting", "--reference-peak", **report)
         return model, "model", seed
 
     records = []
@@ -1165,7 +1171,7 @@ def _fit_models(kpms, project, config, data, metadata, pca, *, training_frames,
             row.update(status="failed", error=str(exc))
             logger.warning("Excluding failed ensemble model %s from EML: %s", name, exc)
         else:
-            _log_gpu_peak(data, training_frames, name, report_path=report_path)
+            _log_gpu_peak(data, training_frames, name, **report)
         records.append(row)
         pd.DataFrame(records).to_csv(summary_path, index=False)
     completed = [row for row in records if row["status"] == "complete"]
@@ -1190,7 +1196,7 @@ def _fit_models(kpms, project, config, data, metadata, pca, *, training_frames,
     _plot_eml_scores(summary, project)
     selected = completed[best]
     model, _, _, _ = kpms.load_checkpoint(project, selected["model_name"])
-    _log_gpu_peak(data, training_frames, "model selection", "--reference-peak", report_path=report_path)
+    _log_gpu_peak(data, training_frames, "model selection", "--reference-peak", **report)
     logger.info("Selected %s (seed %d), EML %.6g; labeling all frames with this model",
                 selected["model_name"], selected["seed"], scores[best])
     return model, selected["model_name"], selected["seed"]
@@ -2105,14 +2111,16 @@ def scan_kappa(
     del training
     for index, kappa in enumerate(kappas, 1):
         logger.info("Scan candidate %d/%d: kappa %.6g", index, len(kappas), kappa)
+        name = f"{prefix}-{kappa}"
         _fit_model(
             kpms, project, config, data, metadata, pca, kappa=kappa,
             ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
             parallel=parallel, verbose=verbose, ar_only=ar_only,
-            model_name=f"{prefix}-{kappa}", save_every=5,
+            model_name=name, save_every=5,
             seed=seed,
         )
-    _log_gpu_peak(data, training_frames, "fitting", "--reference-peak")
+        _log_gpu_peak(data, training_frames, name, "--reference-peak" if index == len(kappas) else None,
+                      report_path=project / "gpu_memory.csv", latent_dim=latent_dim, parallel=parallel)
     figure, median_frames = kpms.plot_kappa_scan(kappas, project, prefix)
     durations = np.asarray(median_frames) / model_fps
     summary = pd.DataFrame({

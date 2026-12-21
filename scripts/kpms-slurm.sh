@@ -58,15 +58,15 @@ _kpms_slurm_job() {
             model=(markolab-segment-pca) ;;
         kappa_scan)
             (( $# >= 2 )) || { echo 'Expected FILE [FILE ...] LATENT_DIM' >&2; return 2; }
-            slurm=(--constraint "$gpu_constraint" --ngpus 1 --wall-time 5:00:00 --memory 45GB)
+            slurm=(--constraint "$gpu_constraint" --ngpus 1 --ncpus 4 --wall-time 5:00:00 --memory 45GB)
             model=(exec env -u LD_LIBRARY_PATH JAX_PLATFORMS=cuda markolab-segment-kappa-scan
-                   --serial --latent-dim="${@: -1}")
+                   --latent-dim="${@: -1}")
             set -- "${@:1:$(($# - 1))}" ;;
         train)
             (( $# >= 3 )) || { echo 'Expected FILE [FILE ...] LATENT_DIM KAPPA' >&2; return 2; }
             slurm=(--constraint "$gpu_constraint" --ngpus 1 --ncpus 4 --wall-time 36:00:00 --memory 45GB)
             model=(markolab-segment-train-kpms --syllable-movies --syllable-movie-grid 4 4
-                   --serial --apply-parallel --apply-batch-size 8 --latent-dim="${@: -2:1}" --kappa "${@: -1}")
+                   --apply-parallel --apply-batch-size 16 --latent-dim="${@: -2:1}" --kappa "${@: -1}")
             set -- "${@:1:$(($# - 2))}" ;;
     esac
 
