@@ -258,6 +258,35 @@ class PreprocessingTests(unittest.TestCase):
         self.assertTrue(rows.parallel_message_passing.all())
         self.assertIn("--reference-peak 123 4.000 --reference-latent-dim 8", "\n".join(log.output))
 
+    def test_scan_continues_only_on_requested_sampler_nans(self):
+        from matplotlib.figure import Figure
+
+        prepared = (None, {}, {"clip": np.zeros((100, 4, 3))}, km.BODY_PARTS, None, {}, {}, 100.)
+        config = {**self.kpms.load_config.return_value, "cen_hypparams": {"sigmasq_loc": 1.},
+                  "error_estimator": {"slope": -1., "intercept": .5}}
+        self.kpms.plot_kappa_scan.return_value = Figure(), [5]
+        ar = km.SamplerNaNError("AR failed", stage="AR fit")
+        full = km.SamplerNaNError("SLDS failed", stage="Full-model fit")
+        with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
+            km, "_prepare_recordings", return_value=prepared,
+        ), patch.object(km, "_prepare_model", return_value=(config, {"Y": np.zeros(1)}, {}, None)), patch.object(
+            km, "_fit_model", side_effect=[ar, ar, {}, full, full, ar, RuntimeError("GPU error")],
+        ):
+            with self.assertRaises(km.SamplerNaNError):
+                km.scan_kappa(self.source, kappas=[100, 200])
+            run = km.scan_kappa(self.source, kappas=[100, 200, 300], continue_on_nan=True)
+            failed = km.scan_kappa(self.source, kappas=[100, 200], continue_on_nan=True)
+            with self.assertRaisesRegex(RuntimeError, "GPU error"):
+                km.scan_kappa(self.source, kappas=[100, 200], continue_on_nan=True)
+        rows = pd.read_csv(run / "fit_status.csv", keep_default_na=False)
+        self.assertEqual(rows.status.tolist(), ["sampler_nan", "passed", "sampler_nan"])
+        self.assertEqual(rows.failed_stage.tolist(), ["AR fit", "", "Full-model fit"])
+        self.assertEqual(rows.ar_kappa.tolist(), [1000, 2000, 3000])
+        self.kpms.plot_kappa_scan.assert_called_once_with([200], run, "kappa")
+        self.assertEqual(pd.read_csv(run / "summary.csv").kappa.tolist(), [200])
+        self.assertEqual(pd.read_csv(failed / "fit_status.csv").status.tolist(), ["sampler_nan"] * 2)
+        self.assertFalse((failed / "summary.csv").exists())
+
     def test_scan_reports_seconds_from_timestamps_or_explicit_fps(self):
         from matplotlib.figure import Figure
 

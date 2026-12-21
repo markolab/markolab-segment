@@ -28,6 +28,10 @@ class NoUsableTrainingData(ValueError):
 class SamplerNaNError(ValueError):
     """A model fit terminated because the sampler produced NaNs."""
 
+    def __init__(self, message, *, stage=None):
+        super().__init__(message)
+        self.stage = stage
+
 
 SESSION_KEY = "session_uuid"
 TIMESTAMP_KEY = "timestamp"
@@ -1105,7 +1109,7 @@ def _report_sampler_nans(stage, kappa=None):
                 raise
             description = stage if kappa is None else f"{stage} (kappa {kappa:.6g})"
             logger.warning("%s: %s", description, str(exc).strip())
-            raise SamplerNaNError(f"{description} stopped because the sampler encountered NaNs.") from exc
+            raise SamplerNaNError(f"{description} stopped because the sampler encountered NaNs.", stage=stage) from exc
 
 
 def _fit_model(
@@ -2092,7 +2096,7 @@ def scan_kappa(
     serial=False, verbose=False, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS, skeleton_edges=(),
     nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False, double_precision_ar=False,
     error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT,
-    added_noise_level=ADDED_NOISE_LEVEL, seed=0, **recording_options,
+    added_noise_level=ADDED_NOISE_LEVEL, seed=0, continue_on_nan=False, **recording_options,
 ):
     """Compare syllable durations and return the timestamped run directory."""
     sources = _parquet_paths(source)
@@ -2128,18 +2132,38 @@ def scan_kappa(
         added_noise_level=added_noise_level,
     )
     del training
+    completed = []
     for index, kappa in enumerate(kappas, 1):
         logger.info("Scan candidate %d/%d: kappa %.6g", index, len(kappas), kappa)
         name = f"{prefix}-{kappa}"
-        _fit_model(
-            kpms, project, config, data, metadata, pca, kappa=kappa,
-            ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
-            parallel=parallel, verbose=verbose, ar_only=ar_only,
-            model_name=name, save_every=5, seed=seed, double_precision_ar=double_precision_ar,
-        )
+        error = stage = ""
+        try:
+            _fit_model(
+                kpms, project, config, data, metadata, pca, kappa=kappa,
+                ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
+                parallel=parallel, verbose=verbose, ar_only=ar_only,
+                model_name=name, save_every=5, seed=seed, double_precision_ar=double_precision_ar,
+            )
+            completed.append(kappa)
+        except SamplerNaNError as exc:
+            if not continue_on_nan:
+                raise
+            stage, error = exc.stage, str(exc)
+            logger.warning("Skipping candidate %.6g: %s", kappa, error)
+        if continue_on_nan:
+            with (project / "fit_status.csv").open("a", newline="") as stream:
+                writer = csv.writer(stream)
+                if index == 1:
+                    writer.writerow(["kappa", "ar_kappa", "training_frames", "status", "failed_stage", "error"])
+                writer.writerow([kappa, kappa if ar_only else kappa * ar_kappa_factor,
+                                 training_frames, "sampler_nan" if error else "passed", stage, error])
         _log_gpu_peak(data, training_frames, name, "--reference-peak" if index == len(kappas) else None,
                       report_path=project / "gpu_memory.csv", latent_dim=latent_dim, parallel=parallel,
                       double_precision_ar=double_precision_ar)
+    if not completed:
+        logger.warning("All candidates encountered NaNs. See %s", project / "fit_status.csv")
+        return project
+    kappas = completed
     figure, median_frames = kpms.plot_kappa_scan(kappas, project, prefix)
     durations = np.asarray(median_frames) / model_fps
     summary = pd.DataFrame({

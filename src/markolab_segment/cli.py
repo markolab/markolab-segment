@@ -391,6 +391,9 @@ def cli(sources, verbose, single_precision, **options):
               show_default="100 to 1,000,000 in half-decade steps",
               type=click.FloatRange(min=0, min_open=True),
               help="Final-model kappa candidate. Repeat to supply a replacement grid.")
+@click.option("--continue-on-nan", is_flag=True,
+              help="Log each candidate in fit_status.csv and continue after sampler NaNs. "
+                   "Only completed fits contribute to the duration plot and summary.")
 @click.option("--target-duration", type=click.FloatRange(min=0, min_open=True),
               default=TARGET_DURATION, help="Target median syllable duration in seconds.")
 @click.option("--ar-iters", type=click.IntRange(min=1), default=SCAN_AR_ITERS,
