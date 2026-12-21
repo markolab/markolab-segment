@@ -293,6 +293,27 @@ def estimate_cli(sources, verbose, **options):
     _run(estimate_fit_size, sources, verbose, options)
 
 
+@click.command(context_settings={"show_default": True})
+@_sampling_options
+@_inferred_fps
+@click.option("--stride", type=click.IntRange(min=1), default=DEFAULT_STRIDE)
+@click.option("--latent-dim", type=click.IntRange(min=1), default=6)
+@click.option("--anterior", multiple=True, default=ANTERIOR, help="Front heading landmark. Repeat for several.")
+@click.option("--posterior", multiple=True, default=POSTERIOR, help="Rear heading landmark. Repeat for several.")
+@click.option("--max-loss-fraction", type=click.FloatRange(min=0, max=1, max_open=True), default=.01,
+              help="Maximum fractional loss of observed rows and estimated AR windows in suggested settings.")
+@click.option("--checkpoint", type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="Optional checkpoint.h5 for per-state AR condition numbers.")
+@click.option("--iteration", type=click.IntRange(min=0), help="Checkpoint snapshot. Defaults to the latest.")
+@click.option("--runs-dir", type=click.Path(file_okay=False, path_type=Path),
+              help="Parent directory for a new stability report.")
+def diagnostics_cli(sources, verbose, **options):
+    """Check full recordings for instability on CPU and suggest settings without fitting."""
+    from .diagnostics import diagnose_stability
+
+    _run(diagnose_stability, sources, verbose, options)
+
+
 def _sampler_options(command):
     command = click.option("--seed", type=click.IntRange(min=0, max=2**32 - 1), default=0,
                            help="Initial model seed; multiple fits use consecutive seeds.")(command)

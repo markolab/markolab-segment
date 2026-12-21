@@ -24,6 +24,7 @@ cuda = ["keypoint-moseq[cuda]>=0.8.10"]
 
 [project.scripts]
 markolab-segment-estimate = "markolab_segment.cli:estimate_cli"
+markolab-segment-diagnose-kpms = "markolab_segment.cli:diagnostics_cli"
 markolab-segment-merge-kpms = "markolab_segment.cli:merge_cli"
 markolab-segment-train-kpms = "markolab_segment.cli:cli"
 markolab-segment-kappa-scan-kpms = "markolab_segment.cli:scan_cli"
