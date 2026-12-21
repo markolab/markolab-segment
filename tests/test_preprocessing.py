@@ -61,7 +61,7 @@ class PreprocessingTests(unittest.TestCase):
                     with self.subTest(command=command.name, runs_dir=root):
                         options = ["--output", str(labels)] if command is cli else []
                         if root is not None:
-                            options.extend(["--runs-dir", str(root)])
+                            options.extend(["--runs-dir", str(root), "--coordinate-scale", "1000"])
                         with self.assertRaises(StopAfterPreparation):
                             CliRunner().invoke(command, [*options, *inputs], catch_exceptions=False)
                         run = model.call_args.args[1]
@@ -69,6 +69,7 @@ class PreprocessingTests(unittest.TestCase):
                         self.assertTrue(run.name.endswith(suffix), run.name)
                         recipe = json.loads((run / "preprocessing.json").read_text())
                         self.assertEqual(recipe["sources"], [str(Path(path).resolve()) for path in inputs])
+                        self.assertEqual(recipe["coordinate_scale"], 1000 if root else 1)
                         self.assertEqual(recipe["interpolate_gap_frames"], 5)
                         self.assertEqual(recipe["skip_start_seconds"], 1)
         self.assertTrue(labels.parent.is_dir())
@@ -311,7 +312,7 @@ class PreprocessingTests(unittest.TestCase):
         self.metrics["size_normalization"] = normalization
         km._save_preprocessing(
             self.project, normalization, fps=60., stride=2, session_key="recording",
-            timestamp_key="seconds", coordinate_template="{part}_{axis}_depth",
+            timestamp_key="seconds", coordinate_template="{part}_{axis}_depth", coordinate_scale=10,
             start_time_key="date", since=datetime(2026, 9, 10),
             gap_factor=1.5, min_segment_frames=30, skip_start_seconds=1.,
             interpolate_gap_frames=5, train_seconds=200.,
@@ -320,6 +321,7 @@ class PreprocessingTests(unittest.TestCase):
         self.assertEqual((options["fps"], options["stride"]), (60., 2))
         self.assertEqual((options["session_key"], options["timestamp_key"]), ("recording", "seconds"))
         self.assertEqual(options["coordinate_template"], "{part}_{axis}_depth")
+        self.assertEqual(options["coordinate_scale"], 10)
         self.assertEqual((options["start_time_key"], options["since"]), ("date", datetime(2026, 9, 10)))
         self.assertEqual((options["gap_factor"], options["min_segment_frames"]), (1.5, 30))
         self.assertEqual((options["skip_start_seconds"], options["interpolate_gap_frames"]), (1., 5))
@@ -332,6 +334,7 @@ class PreprocessingTests(unittest.TestCase):
         with self.assertLogs(km.logger, "WARNING") as log:
             options = self.prepare_checkpoint()
         self.assertIn("Legacy checkpoint", log.output[0])
+        self.assertEqual(options["coordinate_scale"], 1)
         self.assertEqual(options["since"], datetime(2026, 9, 10))
         self.assertEqual(options["interpolate_gap_frames"], 0)
         self.assertEqual(options["skip_start_seconds"], 0)

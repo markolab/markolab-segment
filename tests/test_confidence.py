@@ -58,6 +58,23 @@ class ConfidenceTests(unittest.TestCase):
         )
         self.assertEqual(normalization["size_factors"], {"a": 1.5, "b": .75})
 
+    def test_coordinate_scale_applies_once_to_clips_and_full_segments(self):
+        options = dict(size_normalize=True, train_seconds=.6)
+        keys, segments, training, _, normalization, scores, *_ = self.prepare(**options)
+        scaled_keys, scaled, clips, _, norm, conf, *_ = self.prepare(coordinate_scale=10, **options)
+        pd.testing.assert_frame_equal(scaled_keys, keys)
+        self.assertEqual(norm, normalization)
+        for key, (pose, rows, _) in segments.items():
+            np.testing.assert_allclose(scaled[key][0], pose * 10)
+            np.testing.assert_array_equal(scaled[key][1], rows)
+        for key, pose in training.items():
+            np.testing.assert_allclose(clips[key], pose * 10)
+        for key, values in scores.items():
+            np.testing.assert_array_equal(conf[key], values)
+        for scale in (0, -1, np.inf, np.nan):
+            with self.subTest(scale=scale), self.assertRaisesRegex(ValueError, "Coordinate scale"):
+                km._prepare_recordings(self.source, coordinate_scale=scale)
+
     def test_cutoff_missing_scores_and_custom_columns(self):
         column = "left_shoulder_confidence"
         self.frames.loc[24:29, column] = [.1, .5, .8, np.nan, np.inf, 1.2]

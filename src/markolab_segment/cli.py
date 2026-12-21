@@ -186,6 +186,9 @@ def _data_options(command):
                      help="Landmark to fit. Repeat to supply a replacement list."),
         click.option("--coordinate-template", default=COORDINATE_TEMPLATE,
                      help="3D column template with {part} and {axis} fields."),
+        click.option("--coordinate-scale", type=click.FloatRange(min=0, min_open=True), default=1.0,
+                     help="Multiply XYZ after size normalization and before adding noise. "
+                          "Use 1000 to convert mm to micrometers. Checkpoints reuse the saved scale."),
         click.option("--confidence-template", default=CONFIDENCE_TEMPLATE,
                      help="Merged confidence column template with a {part} field."),
         click.option("--confidence-threshold", type=click.FloatRange(min=0, max=1),
@@ -249,7 +252,7 @@ def _recording_options(command):
         click.option("--error-intercept", type=float, default=ERROR_INTERCEPT,
                      help="Intercept of the log10 confidence-to-error regression (SLDS noise prior)."),
         click.option("--added-noise-level", type=click.FloatRange(min=0), default=ADDED_NOISE_LEVEL,
-                     help="Uniform coordinate-noise half-width in coordinate units (mm here). "
+                     help="Uniform noise half-width in scaled coordinate units. "
                           "Use 0 to disable. Checkpoint labeling reuses the saved value."),
         click.option("--latent-dim", type=click.IntRange(min=1), default=6,
                      help="Number of latent pose dimensions."),

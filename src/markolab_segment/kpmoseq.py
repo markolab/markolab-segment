@@ -126,7 +126,7 @@ def _save_preprocessing(project, normalization, *, fps, stride, sources=(), sess
                         timestamp_key=TIMESTAMP_KEY, **options):
     """Keep the recording recipe alongside the model, including fixed VEH scales."""
     recipe = {
-        "coordinate_template": COORDINATE_TEMPLATE, "start_time_key": START_TIME_KEY,
+        "coordinate_template": COORDINATE_TEMPLATE, "coordinate_scale": 1.0, "start_time_key": START_TIME_KEY,
         "gap_factor": GAP_FACTOR, "min_segment_frames": MIN_SEGMENT_FRAMES,
         "since": None, "skip_start_seconds": DEFAULT_SKIP_START_SECONDS,
         "interpolate_gap_frames": DEFAULT_INTERPOLATE_GAP_FRAMES,
@@ -240,7 +240,7 @@ def _infer_source_fps(recording_times, excluded_sessions, skip_start_seconds):
 def _prepare_recordings(
     source, *, bodyparts=BODY_PARTS, include_tail=False, session_key=SESSION_KEY,
     timestamp_key=TIMESTAMP_KEY, start_time_key=START_TIME_KEY,
-    coordinate_template=COORDINATE_TEMPLATE, since=None, fps=100, stride=DEFAULT_STRIDE,
+    coordinate_template=COORDINATE_TEMPLATE, coordinate_scale=1.0, since=None, fps=100, stride=DEFAULT_STRIDE,
     train_seconds=None, gap_factor=GAP_FACTOR, min_segment_frames=MIN_SEGMENT_FRAMES,
     interpolate_gap_frames=DEFAULT_INTERPOLATE_GAP_FRAMES, skip_start_seconds=DEFAULT_SKIP_START_SECONDS,
     size_normalize=False, subject_key=SUBJECT_KEY, treatment_key=TREATMENT_KEY,
@@ -253,6 +253,9 @@ def _prepare_recordings(
         raise ValueError("Provide a finite positive source frame rate.")
     if not isinstance(stride, (int, np.integer)) or stride < 1:
         raise ValueError("Provide a positive integer stride.")
+    if not np.isfinite(coordinate_scale) or coordinate_scale <= 0:
+        raise ValueError("Coordinate scale must be finite and positive.")
+    logger.info("Coordinate scale: %.6g model units per input unit", coordinate_scale)
     if not np.isfinite(confidence_threshold) or not 0 <= confidence_threshold <= 1:
         raise ValueError("Confidence threshold must be finite and between 0 and 1.")
     if train_seconds == 0:
@@ -419,6 +422,8 @@ def _prepare_recordings(
             xyz -= center
             xyz *= size_factors[subjects[session]]
             xyz += center
+        if coordinate_scale != 1:
+            xyz *= coordinate_scale
         intervals = np.diff(times)
         if len(intervals) and not np.isclose(np.median(intervals) * fps, 1, rtol=.05):
             logger.warning("Recording %s has median frame interval %.6g s, inconsistent with --fps %.6g; "
@@ -1045,6 +1050,7 @@ def calibrate_noise(
                      recordings_selected=len(selected),
                      since=pd.Timestamp(since).isoformat() if since is not None else None,
                      coordinate_template=recording_options.get("coordinate_template", COORDINATE_TEMPLATE),
+                     coordinate_scale=recording_options.get("coordinate_scale", 1.0),
                      confidence_template=recording_options.get("confidence_template", CONFIDENCE_TEMPLATE),
                      skip_start_seconds=recording_options.get("skip_start_seconds", DEFAULT_SKIP_START_SECONDS) or 0)
     project = _create_run_directory(source.parent / "_kpms", runs_dir)
@@ -1531,7 +1537,7 @@ def _movie_geometry(pose, parts, config):
 def _save_consensus_movies(
     kpms, project, segments, frame_keys, probability_path, config, fps, stride, order, *,
     model_name, iteration, output_dir, grid=SYLLABLE_MOVIE_GRID, bodyparts=None,
-    display_coordinates=None, movie_coordinates=None, movie_results=None,
+    display_coordinates=None, movie_coordinates=None, movie_results=None, coordinate_scale=1.0,
 ):
     """Render the framewise posterior calls using the fit's ranked state IDs."""
     output_dir = Path(output_dir)
@@ -1606,7 +1612,7 @@ def _save_consensus_movies(
             calls[CONSENSUS_KEY] = pd.arrays.IntegerArray(labels, labels < 0)
             calls.to_parquet(staged_movies / "consensus.parquet", index=False)
         _save_syllable_movies(kpms, project, coordinates, results, config, fps, grid,
-                              output_dir=staged_movies, bodyparts=bodyparts)
+                              output_dir=staged_movies, bodyparts=bodyparts, coordinate_scale=coordinate_scale)
         (staged_movies / "consensus.json").write_text(json.dumps({
             "probabilities": str(Path(probability_path).resolve()), "model_name": model_name,
             "syllable_order": list(map(int, order)), "decoding": "framewise posterior argmax; no smoothing",
@@ -1648,7 +1654,7 @@ def _save_syllable_quality(project, labels, durations, fps):
 
 
 def _save_syllable_movies(kpms, project, coordinates, results, config, fps, grid=SYLLABLE_MOVIE_GRID,
-                          *, output_dir=None, bodyparts=None):
+                          *, output_dir=None, bodyparts=None, coordinate_scale=1.0):
     rows, cols = grid
     before, after = round(0.25 * fps), max(1, round(0.75 * fps))
     instances = kpms.get_syllable_instances(
@@ -1701,8 +1707,9 @@ def _save_syllable_movies(kpms, project, coordinates, results, config, fps, grid
                     "start_model_frame": start + offset, "stop_model_frame": end + offset,
                     "mean_posterior_probability": probability,
                 })
+            # Keep the movie crop in source units across scale experiments.
             poses[tile], centers[tile] = _align_movie_bout(
-                coordinates[key][clip], result["centroid"][clip], torso,
+                coordinates[key][clip] / coordinate_scale, result["centroid"][clip] / coordinate_scale, torso,
                 before, result["heading"][start],
                 anterior=anterior, posterior=posterior,
             )
@@ -1848,6 +1855,7 @@ def fit_syllables(
         saved_paths = _parquet_paths(metrics["source"])
         if [str(path.resolve()) for path in saved_paths] != source_paths:
             raise ValueError("Provide the same input Parquet files in the same order as the completed fit.")
+        recording_options["coordinate_scale"] = metrics.get("coordinate_scale", 1.0)
         recipe_path = project / "preprocessing.json"
         if recipe_path.exists():
             recipe = json.loads(recipe_path.read_text())
@@ -1896,6 +1904,7 @@ def fit_syllables(
         raise ValueError("The syllable column must be distinct from the session and timestamp columns.")
     if posterior_average and CONSENSUS_KEY in (session_key, timestamp_key, syllable_key):
         raise ValueError(f"{CONSENSUS_KEY!r} is reserved for posterior consensus calls.")
+    coordinate_scale = recording_options.get("coordinate_scale", 1.0)
     (sidecar, segments, training, parts, normalization,
      confidences, display_coordinates, fps) = _prepare_recordings(
         sources, session_key=session_key, timestamp_key=timestamp_key,
@@ -1952,6 +1961,7 @@ def fit_syllables(
             "confidence_threshold": config["confidence_threshold"],
             "error_estimator": config["error_estimator"],
             "added_noise_level": float(config["added_noise_level"]),
+            "coordinate_scale": coordinate_scale,
             "model_name": model_name, "num_models": num_models,
             "seed": seed, "selected_seed": selected_seed,
             "interpolate_gap_frames": recording_options.get("interpolate_gap_frames", DEFAULT_INTERPOLATE_GAP_FRAMES) or 0,
@@ -2059,7 +2069,7 @@ def fit_syllables(
             movie_dir = project / f"{output.stem}_movies" if apply_checkpoint is not None else None
             _save_syllable_movies(
                 kpms, project, movie_coordinates, movie_results, config, model_fps, syllable_movie_grid,
-                output_dir=movie_dir,
+                output_dir=movie_dir, coordinate_scale=coordinate_scale,
                 bodyparts=list(dict.fromkeys((*parts, *TAIL_PARTS))) if movie_include_tail else None,
             )
 
@@ -2068,6 +2078,7 @@ def fit_syllables(
             kpms, project, segments, sidecar[[session_key, timestamp_key]], probability_path,
             config, model_fps, stride, order, model_name=model_name, iteration=iteration,
             output_dir=consensus_movie_dir, grid=syllable_movie_grid,
+            coordinate_scale=coordinate_scale,
             bodyparts=list(dict.fromkeys((*parts, *TAIL_PARTS))) if movie_include_tail else None,
             display_coordinates=display_coordinates, movie_coordinates=movie_coordinates, movie_results=movie_results,
         )
@@ -2147,6 +2158,7 @@ def scan_kappa(
         "error_slope": config["error_estimator"]["slope"],
         "error_intercept": config["error_estimator"]["intercept"],
         "added_noise_level": float(config["added_noise_level"]),
+        "coordinate_scale": recording_options.get("coordinate_scale", 1.0),
         "seed": seed,
         "median_duration_frames": median_frames,
         "median_duration_seconds": durations,
