@@ -5,7 +5,7 @@
 # Defaults are stride 2, single precision and added noise 0.001. Override with
 # --stride N, --single-precision or --double-precision, --added-noise-level N or --coordinate-scale N.
 # Kappa scans and training accept --double-precision-ar for initialization and AR fitting,
-# and --large-gpu to request only the original 80 GB and larger GPUs.
+# and --large-gpu to request only GPUs with at least 80 GB.
 # Training also accepts --error-slope, --error-intercept, --runs-dir, --num-models,
 # --fit-iters, --apply-batch-size N (default 16 segments) and --no-posterior-average.
 
@@ -17,8 +17,7 @@ _kpms_slurm_job() {
     local task=$1
     shift
     local stride=2 train_seconds=0 apply_batch_size=16 flag value cmd
-    local env_name=depth-keys-blackwell
-    local large_gpus='H200|H100|A100-80GB|gpu-rtxpro-blackwell'
+    local large_gpus='H200|H100|A100-80GB'
     # Exclude V100-32GB because CUDA 13 dropped support for Volta.
     local gpu_constraint="$large_gpus|A100-40GB|L40S"
     local -a positional=() model slurm fit_options=()
@@ -65,7 +64,6 @@ _kpms_slurm_job() {
     case "$task" in
         pca)
             (( $# >= 1 )) || { echo 'Expected FILE [FILE ...]' >&2; return 2; }
-            env_name=depth-keys
             slurm=(--ncpus 8 --wall-time 1:00:00 --memory 80GB)
             model=(markolab-segment-pca) ;;
         kappa_scan)
@@ -87,6 +85,6 @@ _kpms_slurm_job() {
     # Quote each job argument, then escape it for create-slurm's double-quoted --wrap.
     cmd=$(python3 -c 'import shlex, sys; print(shlex.join(sys.argv[1:]))' "${model[@]}") || return
     cmd=$(printf '%s' "$cmd" | sed 's/[\\$"`]/\\&/g') || return
-    markolab-cli create-slurm --prefix "module load anaconda3/2023.03; conda activate $env_name" \
+    markolab-cli create-slurm --prefix "module load anaconda3/2023.03; conda activate depth-keys" \
         "${slurm[@]}" "$cmd"
 }
