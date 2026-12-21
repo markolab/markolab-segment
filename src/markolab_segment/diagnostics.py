@@ -12,6 +12,7 @@ from scipy.linalg import helmert
 from . import kpmoseq as km
 
 logger = logging.getLogger(__name__)
+AR_LAGS = 3  # Keypoint-MoSeq's default for new fits.
 
 
 def _runs(mask):
@@ -88,7 +89,7 @@ def _settings(segments, times, fps, stride, minimum, gap, gap_factor, max_loss):
     candidates.update((k, gap_factor) for k in (1, 2) if k < gap)
     for limit, factor in sorted(candidates):
         lengths = []
-        for pose, ids, positions in segments.values():
+        for key, (pose, ids, positions) in segments.items():
             if (limit, factor) == (gap, gap_factor):
                 cuts = []
             elif limit == 0:
@@ -99,15 +100,20 @@ def _settings(segments, times, fps, stride, minimum, gap, gap_factor, max_loss):
             for a, b in zip(edges[:-1], edges[1:]):
                 clip = pose[positions[a]:positions[b - 1] + 1:stride]
                 if len(clip) >= minimum and np.isfinite(clip).all(2).any(0).all():
-                    lengths.append((len(clip), b - a, positions[b - 1] - positions[a] + 1 - (b - a)))
+                    holes = positions[b - 1] - positions[a] + 1 - (b - a)
+                    lengths.append((key, len(clip), b - a, holes))
         for cutoff in sorted(minima):
-            kept = [(n, count, holes) for n, count, holes in lengths if n >= cutoff]
+            kept = [row for row in lengths if row[1] >= cutoff]
+            # Dropping one short segment must not cancel a split in an unrelated recording.
+            splits = len(kept) - len({key for key, *_ in kept})
+            bridged = sum(holes for _, _, _, holes in kept)
             rows.append(dict(min_segment_frames=cutoff, interpolate_gap_frames=limit, gap_factor=factor,
-                             segments=len(kept), short_segments=sum(n < .5 * rate for n, _, _ in kept),
-                             source_rows=sum(count for _, count, _ in kept),
-                             bridged_source_frames=sum(holes for _, _, holes in kept),
-                             model_frames=sum(n for n, _, _ in kept),
-                             lagged_frames=sum(max(0, n - 3) for n, _, _ in kept)))
+                             segments=len(kept), short_segments=sum(n < .5 * rate for _, n, _, _ in kept),
+                             source_rows=sum(count for _, _, count, _ in kept),
+                             bridged_source_frames=bridged, extra_splits=splits,
+                             gap_cost_source_frames=bridged + splits * AR_LAGS * stride,
+                             model_frames=sum(n for _, n, _, _ in kept),
+                             lagged_frames=sum(max(0, n - AR_LAGS) for _, n, _, _ in kept)))
     table = pd.DataFrame(rows)
     table["current"] = ((table.min_segment_frames == minimum) & (table.interpolate_gap_frames == gap)
                         & (table.gap_factor == gap_factor))
@@ -115,7 +121,7 @@ def _settings(segments, times, fps, stride, minimum, gap, gap_factor, max_loss):
     # Limit both lost observations and lost AR windows from increased fragmentation.
     eligible = table[(table.source_rows >= base.source_rows * (1 - max_loss)) &
                      (table.lagged_frames >= base.lagged_frames * (1 - max_loss))]
-    best = eligible.sort_values(["short_segments", "bridged_source_frames", "source_rows", "lagged_frames",
+    best = eligible.sort_values(["short_segments", "gap_cost_source_frames", "source_rows", "lagged_frames",
                                  "current", "min_segment_frames", "interpolate_gap_frames"],
                                 ascending=[True, True, False, False, False, True, False]).index[0]
     table["recommended"] = (table.index == best) & (base.source_rows > 0)
@@ -241,7 +247,9 @@ def _save_diagnostics(sources, runs_dir, segments, points, windows, settings, ei
         remarks.append(f"Try {' '.join(flags)} with stride {stride}. This retains {best.source_rows:,} of "
                        f"{current.source_rows:,} currently included source rows and {best.lagged_frames:,} of "
                        f"{current.lagged_frames:,} estimated AR windows.")
-        remarks.append(f"Segments under 0.5 s change from {current.short_segments} to {best.short_segments}. "
+        remarks.append(f"Retained segments change from {current.segments:,} to {best.segments:,} "
+                       f"with {best.extra_splits:,} additional splits. "
+                       f"Segments under 0.5 s change from {current.short_segments} to {best.short_segments}. "
                        f"Bridged source frames change from {current.bridged_source_frames} to "
                        f"{best.bridged_source_frames}.")
     # Conditioning of the requested subspace matters for whitening. Alignment
@@ -320,8 +328,9 @@ def _save_diagnostics(sources, runs_dir, segments, points, windows, settings, ei
         f"Aligned pose covariance condition at D={latent_dim} = {ratio:.4g}." if ratio is not None
         else f"Aligned pose covariance is singular or unavailable at D={latent_dim}.",
         "", "Settings to test", "", *remarks, "", "How to interpret the checks", "",
-        f"Prefer fewer sub-0.5 s segments, then fewer bridged frames, within {max_loss:.1%} loss of both "
-        "source rows and estimated three-lag AR windows relative to the current settings.",
+        f"Allow at most {max_loss:.1%} loss of source rows and estimated three-lag AR windows. "
+        "Prefer fewer sub-0.5 s segments, then minimize bridged source frames plus "
+        f"{AR_LAGS * stride} source frames per additional split. Each split restarts the AR history.",
         "Review times are source timestamps in seconds. Missing runs of at least 0.5 s are flagged. "
         "Near-stationary means at least 1 s with half the landmarks visible and no observed step above "
         "0.05 input units. A jump exceeds 20 input units per sampled step. These thresholds assume mm.",

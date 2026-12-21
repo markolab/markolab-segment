@@ -82,11 +82,26 @@ class StabilityTests(unittest.TestCase):
             self.assertEqual(row.segments, len(segments))
         best = table.loc[table.recommended].iloc[0]
         self.assertEqual(best.min_segment_frames, 25)
-        self.assertEqual(best.bridged_source_frames, 0)
+        # At stride two, restarting the AR history costs six source frames.
+        self.assertEqual(best.bridged_source_frames, 4)
+        split = table[(table.min_segment_frames == 25) & (table.interpolate_gap_frames == 0)].iloc[0]
+        self.assertEqual(split.extra_splits, 1)
+        self.assertEqual(split.gap_cost_source_frames, 6)
         self.assertEqual(best.short_segments, 0)
         strict = diagnose_stability(self.source, max_loss_fraction=0, **options)
         table = pd.read_csv(strict / "settings.csv")
         self.assertTrue(table.loc[table.current, "recommended"].item())
+
+    def test_bridge_isolated_drops_but_split_a_longer_gap(self):
+        # All candidates meet the loss budget. Only the five-frame gap is worth splitting.
+        ticks = np.delete(np.arange(10_000), [1000, 2000, 3000, 4000, *range(5000, 5005)])
+        self.frames(ticks).to_parquet(self.source)
+        run = diagnose_stability(self.source, fps=100, skip_start_seconds=0)
+        table = pd.read_csv(run / "settings.csv")
+        best = table.loc[table.recommended].iloc[0]
+        self.assertEqual((best.segments, best.extra_splits, best.bridged_source_frames), (2, 1, 4))
+        self.assertEqual(best.gap_cost_source_frames, 7)
+        self.assertIn("Retained segments change from 1 to 2", (run / "report.txt").read_text())
 
     def test_no_usable_segments_still_produces_review(self):
         self.frames(np.arange(8)).to_parquet(self.source)
