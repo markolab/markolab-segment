@@ -2,6 +2,7 @@
 # make_kpmoseq_pca        [--train-seconds N] [--stride N] FILE [FILE ...]
 # make_kpmoseq_kappa_scan [--train-seconds N] [--stride N] FILE [FILE ...] LATENT_DIM
 # make_kpmoseq_train      [OPTIONS] FILE [FILE ...] LATENT_DIM KAPPA
+# All three accept --single-precision (default) or --double-precision.
 # Training also accepts --error-slope, --error-intercept, --runs-dir, --num-models,
 # --fit-iters and --no-posterior-average.
 
@@ -21,6 +22,9 @@ _kpms_slurm_job() {
         flag=${1%%=*}
         case "$flag" in
             --train-seconds|--stride) ;;
+            --single-precision|--double-precision)
+                [[ $1 == "$flag" ]] || { echo "Invalid option: $1" >&2; return 2; }
+                fit_options+=("$flag"); shift; continue ;;
             --error-slope|--error-intercept|--runs-dir|--num-models|--fit-iters)
                 [[ $task == train ]] || { echo "$flag requires the train wrapper" >&2; return 2; } ;;
             --no-posterior-average)
@@ -51,7 +55,7 @@ _kpms_slurm_job() {
             (( $# >= 1 )) || { echo 'Expected FILE [FILE ...]' >&2; return 2; }
             env_name=depth-keys
             slurm=(--ncpus 8 --wall-time 1:00:00 --memory 80GB)
-            model=(markolab-segment-pca --single-precision) ;;
+            model=(markolab-segment-pca) ;;
         kappa_scan)
             (( $# >= 2 )) || { echo 'Expected FILE [FILE ...] LATENT_DIM' >&2; return 2; }
             slurm=(--constraint "$gpu_constraint" --ngpus 1 --wall-time 5:00:00 --memory 45GB)

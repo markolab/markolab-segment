@@ -173,7 +173,7 @@ class PosteriorTests(unittest.TestCase):
         hard = pd.array([0] * len(frames), dtype="Int32")
         hard[0] = pd.NA
         saved[0] = np.nan
-        with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), \
+        with patch.dict("sys.modules", {"keypoint_moseq": self.kpms, "jax": Mock()}), \
                 patch.object(km, "_prepare_recordings", return_value=prepared), \
                 patch.object(km, "_label_frames", return_value=(hard, [212], {}, {})) as label, \
                 patch.object(km, "_save_syllable_quality"), patch.object(km, "_save_syllable_movies") as movies:

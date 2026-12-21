@@ -105,7 +105,7 @@ class ConsensusMovieTests(unittest.TestCase):
         }
         self.kpms.grid_movie.return_value = np.zeros((5, 32, 32, 3), dtype=np.uint8)
         self.kpms.write_video_clip.side_effect = lambda frames, path, fps: Path(path).touch()
-        with patch.dict("sys.modules", {"keypoint_moseq": self.kpms, "cv2": Mock()}), \
+        with patch.dict("sys.modules", {"keypoint_moseq": self.kpms, "jax": Mock(), "cv2": Mock()}), \
                 patch.object(km, "_prepare_recordings", return_value=prepared), \
                 patch.object(km, "_posterior_marginals", return_value={"r": marginals}), \
                 patch.object(km, "_label_frames", return_value=(hard, [6], poses, results)) as label, \

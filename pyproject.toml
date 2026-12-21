@@ -10,7 +10,7 @@ description = "Markolab behavioral segmentation utilities"
 dependencies = [
     "click>=8",
     "h5py",
-    "keypoint-moseq>=0.8",
+    "keypoint-moseq>=0.8.10",
     "numpy",
     "pandas",
     "pyarrow",
@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-cuda = ["keypoint-moseq[cuda]>=0.8"]
+cuda = ["keypoint-moseq[cuda]>=0.8.10"]
 
 [project.scripts]
 markolab-segment-estimate = "markolab_segment.cli:estimate_cli"

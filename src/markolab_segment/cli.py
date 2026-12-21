@@ -136,10 +136,10 @@ def merge_cli(sources, verbose, **options):
     """
     from .merge import merge_keypoints
 
-    _run(merge_keypoints, sources or (Path.cwd(),), verbose, False, options)
+    _run(merge_keypoints, sources or (Path.cwd(),), verbose, options)
 
 
-def _run(command, source, verbose, single_precision, options):
+def _run(command, source, verbose, options, single_precision=None):
     os.environ.setdefault("MPLBACKEND", "Agg")
     stderr = sys.stderr
     handler = logging.StreamHandler(stderr)
@@ -256,8 +256,8 @@ def _recording_options(command):
         click.option("--nan-warning-threshold", type=click.FloatRange(min=0, max=1),
                      default=NAN_WARNING_THRESHOLD,
                      help="Warn when a landmark is missing in more than this fraction of a training clip."),
-        click.option("--single-precision", is_flag=True,
-                     help="Disable JAX float64 to save GPU memory. May cause numerical instability."),
+        click.option("--single-precision/--double-precision", default=True,
+                     help="Use JAX float32 or float64. Choose double precision for older float64 checkpoints."),
     )
     for option in reversed(options):
         command = option(command)
@@ -287,7 +287,7 @@ def _recording_options(command):
               help="Load keypoints and run full CPU preprocessing for an exact frame count. Uses more RAM.")
 def estimate_cli(sources, verbose, **options):
     """Estimate SLDS training and hard-label inference workloads from Parquet metadata on a login node."""
-    _run(estimate_fit_size, sources, verbose, False, options)
+    _run(estimate_fit_size, sources, verbose, options)
 
 
 def _sampler_options(command):
@@ -370,7 +370,7 @@ def cli(sources, verbose, single_precision, **options):
         for option in ("interpolate_gap_frames", "skip_start_seconds", "num_models"):
             if context.get_parameter_source(option) == click.core.ParameterSource.DEFAULT:
                 options.pop(option)  # Reuse the checkpoint's preprocessing and selected model.
-    _run(fit_syllables, sources, verbose, single_precision, options)
+    _run(fit_syllables, sources, verbose, options, single_precision)
 
 
 @click.command(context_settings={"show_default": True})
@@ -393,7 +393,7 @@ def cli(sources, verbose, single_precision, **options):
               help="Additional full-model iterations per candidate.")
 def scan_cli(sources, verbose, single_precision, **options):
     """Compare candidate kappas across the input Parquet files and report median syllable durations in seconds."""
-    _run(scan_kappa, sources, verbose, single_precision, options)
+    _run(scan_kappa, sources, verbose, options, single_precision)
 
 
 @click.command(context_settings={"show_default": True})
@@ -403,7 +403,7 @@ def scan_cli(sources, verbose, single_precision, **options):
               help="Clip length per recording half for PCA. The default of 0 uses all usable frames at the chosen stride.")
 def pca_cli(sources, verbose, single_precision, **options):
     """Inspect shared pose PCA and cumulative variance across the input Parquet files."""
-    _run(check_pca, sources, verbose, single_precision, options)
+    _run(check_pca, sources, verbose, options, single_precision)
 
 
 @click.command(context_settings={"show_default": True})
@@ -423,7 +423,7 @@ def pca_cli(sources, verbose, single_precision, **options):
 @click.option("--seed", type=click.IntRange(min=0), default=0, help="Seed for sampling triplets.")
 def calibration_cli(source, verbose, **options):
     """Estimate error slope/intercept from original-rate VEH jitter; save diagnostics without fitting."""
-    _run(calibrate_noise, source, verbose, False, options)
+    _run(calibrate_noise, source, verbose, options)
 
 
 if __name__ == "__main__":

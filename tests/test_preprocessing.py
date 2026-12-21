@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import warnings
 
 from click.testing import CliRunner
+from jax import config as jax_config  # Load once before tests temporarily patch sys.modules.
 import numpy as np
 import pandas as pd
 
@@ -88,6 +89,22 @@ class PreprocessingTests(unittest.TestCase):
             self.assertEqual(prepare.call_args.args[0], paths)
             self.assertEqual((prepare.call_args.kwargs["fps"], prepare.call_args.kwargs["stride"]), (90, 3))
             self.assertNotIn("sources", prepare.call_args.kwargs)
+
+    def test_model_cli_precision_is_scoped_to_the_command(self):
+        def check_precision(sources, **options):
+            return str(jax_config.jax_enable_x64)
+
+        self.addCleanup(jax_config.update, "jax_enable_x64", jax_config.jax_enable_x64)
+        for command, name in ((cli, "fit_syllables"), (scan_cli, "scan_kappa"), (pca_cli, "check_pca")):
+            for flags, x64 in (([], False), (["--single-precision"], False), (["--double-precision"], True)):
+                with self.subTest(command=command.name, flags=flags), patch(
+                    f"markolab_segment.cli.{name}", check_precision,
+                ):
+                    jax_config.update("jax_enable_x64", not x64)
+                    result = CliRunner().invoke(command, [*flags, str(self.source)])
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    self.assertEqual(result.stdout.strip(), str(x64))
+                    self.assertEqual(jax_config.jax_enable_x64, not x64)
 
     def test_estimate_only_counts_sampled_frames_without_starting_jax(self):
         frames = pd.DataFrame({"session_uuid": "mouse", "timestamp": np.arange(150) / 50,
@@ -273,13 +290,14 @@ class PreprocessingTests(unittest.TestCase):
         def durations(states):
             return np.diff(np.flatnonzero(np.diff(np.r_[-1, states, -1])))
 
-        model = {"states": {"z": np.array([[0, 0], [0, 0]])}}
+        model = {"states": {"z": np.array([[0, 0], [0, 0]])}, "params": {"pi": np.eye(1, dtype=np.float32)}}
         data = {"mask": np.ones((2, 5), dtype=bool)}  # z excludes the first three AR lags.
         metrics = {}
         with patch.dict("sys.modules", {"jax_moseq.utils": SimpleNamespace(get_durations=durations)}):
             km._save_fit_metrics(self.kpms, self.project, model, data, 50, 10., metrics)
         self.assertEqual(metrics["median_syllable_duration_seconds"], .2)
         self.assertEqual(metrics["syllables_used"], 1)
+        self.assertEqual(json.loads((self.project / "fit_metrics.json").read_text())["jax_precision"], "float32")
 
     def test_labeling_nan_warning_stops_before_accepting_partial_results(self):
         def fail(*args, **kwargs):

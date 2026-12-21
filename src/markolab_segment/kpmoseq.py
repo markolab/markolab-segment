@@ -4,7 +4,6 @@ from collections import defaultdict
 from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
-from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 import json
 import logging
@@ -91,18 +90,16 @@ TARGET_DURATION = 0.4
 
 @contextmanager
 def jax_precision(single_precision):
-    if not single_precision:
+    if single_precision is None:  # Non-model commands don't need JAX.
         yield
         return
 
-    # Keypoint-MoSeq enables float64 on import.
-    import_module("keypoint_moseq")
     from jax import config
 
     previous = config.read("jax_enable_x64")
-    config.update("jax_enable_x64", False)
+    config.update("jax_enable_x64", not single_precision)
     try:
-        logger.info("Using single precision for JAX computations")
+        logger.info("Using JAX %s", "float32" if single_precision else "float64")
         yield
     finally:
         config.update("jax_enable_x64", previous)
@@ -1230,6 +1227,7 @@ def _save_fit_metrics(kpms, project, model, data, iteration, fps, metrics, *, mo
                                 if valid.any()])
     metrics.update(
         final_iteration=iteration,
+        jax_precision=model["params"]["pi"].dtype.name,
         syllables_used=int(np.unique(states[mask[:, -states.shape[1]:]]).size),
         median_syllable_duration_seconds=float(np.median(durations) / fps),
     )
