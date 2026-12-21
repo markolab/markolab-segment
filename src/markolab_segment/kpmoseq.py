@@ -90,7 +90,7 @@ TARGET_DURATION = 0.4
 
 @contextmanager
 def jax_precision(single_precision):
-    if single_precision is None:  # Non-model commands don't need JAX.
+    if single_precision is None:  # Leave the current precision unchanged.
         yield
         return
 
@@ -698,7 +698,8 @@ def estimate_fit_size(source, *, fps=None, stride=tuple(range(1, 6)), latent_dim
     return "\n".join(report)
 
 
-def _log_gpu_peak(data, frames, stage, reference_flag=None, *, report_path=None, latent_dim=None, parallel=None):
+def _log_gpu_peak(data, frames, stage, reference_flag=None, *, report_path=None, latent_dim=None,
+                  parallel=None, double_precision_ar=False):
     """Report JAX's process-wide high-water mark on backends that expose it."""
     for device in getattr(data.get("Y"), "devices", lambda: ())():
         if device.platform == "gpu":
@@ -716,7 +717,9 @@ def _log_gpu_peak(data, frames, stage, reference_flag=None, *, report_path=None,
                 if report_path is not None:
                     # Keypoint-MoSeq defaults to parallel message passing on GPU.
                     row = dict(stage=stage, training_frames=frames, latent_dim=latent_dim,
-                               jax_precision=data["Y"].dtype.name, parallel_message_passing=parallel is not False,
+                               jax_precision=data["Y"].dtype.name,
+                               ar_precision="float64" if double_precision_ar else data["Y"].dtype.name,
+                               parallel_message_passing=parallel is not False,
                                device=str(device), process_peak_gib=f"{peak_gib:.3f}")
                     with report_path.open("a", newline="") as stream:
                         writer = csv.DictWriter(stream, fieldnames=row.keys())
@@ -1102,26 +1105,30 @@ def _report_sampler_nans(stage, kappa=None):
 def _fit_model(
     kpms, project, config, data, metadata, pca, *, kappa, ar_kappa_factor,
     ar_iters, fit_iters, parallel, verbose, ar_only=False, model_name=None, save_every=-1,
-    seed=0,
+    seed=0, double_precision_ar=False,
 ):
     ar_kappa = kappa if ar_only else kappa * ar_kappa_factor
     if not all(np.isfinite(value) and value > 0 for value in (kappa, ar_kappa)):
         raise ValueError("AR and full-model kappa must be finite and positive.")
-    model = kpms.init_model(data, metadata=metadata, pca=pca, seed=seed, **config)
-    model = kpms.update_hypparams(model, kappa=ar_kappa)
     options = {
-        **config,
         "parallel_message_passing": parallel,
         "save_every_n_iters": save_every,
         "generate_progress_plots": False,
         "verbose": verbose,
     }
-    logger.info("Starting AR fit through iteration %d (kappa %.6g)", ar_iters, ar_kappa)
-    with _report_sampler_nans("AR fit", ar_kappa):
-        _, name = kpms.fit_model(
-            model, data, metadata, project, model_name=model_name, ar_only=True,
-            num_iters=ar_iters, **options,
-        )
+    with jax_precision(single_precision=False if double_precision_ar else None):
+        # load_config builds the heading index arrays in the current JAX precision.
+        ar_config = kpms.load_config(project) if double_precision_ar else config
+        model = kpms.init_model(data, metadata=metadata, pca=pca, seed=seed, **ar_config)
+        model = kpms.update_hypparams(model, kappa=ar_kappa)
+        logger.info("Starting AR fit through iteration %d (kappa %.6g)", ar_iters, ar_kappa)
+        with _report_sampler_nans("AR fit", ar_kappa):
+            model, name = kpms.fit_model(
+                model, data, metadata, project, model_name=model_name, ar_only=True,
+                num_iters=ar_iters, **(ar_config | options),
+            )
+        del model
+    # Keypoint-MoSeq loads the checkpoint in the restored session precision.
     model, _, _, iteration = kpms.load_checkpoint(project, name)
     if iteration != ar_iters:
         raise ValueError(f"AR fit stopped at iteration {iteration} of {ar_iters}.")
@@ -1134,7 +1141,7 @@ def _fit_model(
     with _report_sampler_nans("Full-model fit", kappa):
         kpms.fit_model(
             model, data, metadata, project, model_name=name, start_iter=ar_iters,
-            num_iters=last_iter, **options,
+            num_iters=last_iter, **(config | options),
         )
     model, _, _, iteration = kpms.load_checkpoint(project, name)
     if iteration != last_iter:
@@ -1149,7 +1156,7 @@ def _fit_models(kpms, project, config, data, metadata, pca, *, training_frames,
     if num_models < 1 or not 0 <= seed <= seed + num_models - 1 < 2**32:
         raise ValueError("Provide a positive model count and seeds between 0 and 2**32 - 1.")
     report = dict(report_path=project / "gpu_memory.csv", latent_dim=config["ar_hypparams"]["latent_dim"],
-                  parallel=options.get("parallel"))
+                  parallel=options.get("parallel"), double_precision_ar=options.get("double_precision_ar", False))
     if num_models == 1:
         model = _fit_model(kpms, project, config, data, metadata, pca,
                            model_name="model", seed=seed, **options)
@@ -1759,7 +1766,7 @@ def fit_syllables(
     fit_iters=500, apply_iters=100, serial=False, verbose=False, runs_dir=None, skeleton_edges=(),
     apply_batch_size=APPLY_BATCH_SIZE, apply_checkpoint=None, apply_serial=None,
     syllable_movies=False, syllable_movie_grid=SYLLABLE_MOVIE_GRID, movie_include_tail=False,
-    nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False,
+    nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False, double_precision_ar=False,
     error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT,
     added_noise_level=ADDED_NOISE_LEVEL, num_models=None, seed=0, save_every=100,
     posterior_average=True, posterior_only=False, posterior_output=None, resume_posterior_from=None,
@@ -1929,7 +1936,7 @@ def fit_syllables(
             kpms, project, config, data, metadata, pca, kappa=kappa, training_frames=training_frames,
             ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
             parallel=parallel, verbose=verbose, ar_only=ar_only, num_models=num_models, seed=seed,
-            save_every=save_every,
+            save_every=save_every, double_precision_ar=double_precision_ar,
         )
         full_iters = 0 if ar_only else fit_iters
         iteration = ar_iters + full_iters
@@ -1953,6 +1960,7 @@ def fit_syllables(
             "ar_kappa": kappa if ar_only else kappa * ar_kappa_factor,
             "kappa": kappa,
             "ar_iterations": ar_iters,
+            "ar_precision": "float64" if double_precision_ar else model["params"]["pi"].dtype.name,
             "full_model_iterations": full_iters,
             "checkpoint_interval": save_every,
             "ar_only": ar_only,
@@ -2071,7 +2079,7 @@ def scan_kappa(
     fps=None, stride=DEFAULT_STRIDE, anterior=ANTERIOR, posterior=POSTERIOR, latent_dim=6,
     ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=SCAN_AR_ITERS, fit_iters=SCAN_FIT_ITERS,
     serial=False, verbose=False, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS, skeleton_edges=(),
-    nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False,
+    nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False, double_precision_ar=False,
     error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT,
     added_noise_level=ADDED_NOISE_LEVEL, seed=0, **recording_options,
 ):
@@ -2116,15 +2124,17 @@ def scan_kappa(
             kpms, project, config, data, metadata, pca, kappa=kappa,
             ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
             parallel=parallel, verbose=verbose, ar_only=ar_only,
-            model_name=name, save_every=5,
-            seed=seed,
+            model_name=name, save_every=5, seed=seed, double_precision_ar=double_precision_ar,
         )
         _log_gpu_peak(data, training_frames, name, "--reference-peak" if index == len(kappas) else None,
-                      report_path=project / "gpu_memory.csv", latent_dim=latent_dim, parallel=parallel)
+                      report_path=project / "gpu_memory.csv", latent_dim=latent_dim, parallel=parallel,
+                      double_precision_ar=double_precision_ar)
     figure, median_frames = kpms.plot_kappa_scan(kappas, project, prefix)
     durations = np.asarray(median_frames) / model_fps
     summary = pd.DataFrame({
         "kappa": kappas,
+        "jax_precision": data["Y"].dtype.name,
+        "ar_precision": "float64" if double_precision_ar else data["Y"].dtype.name,
         "ar_only": ar_only,
         "ar_kappa": np.asarray(kappas) * (1 if ar_only else ar_kappa_factor),
         "training_frames": training_frames,

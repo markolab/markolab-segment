@@ -3,6 +3,7 @@
 # make_kpmoseq_kappa_scan [--train-seconds N] [--stride N] FILE [FILE ...] LATENT_DIM
 # make_kpmoseq_train      [OPTIONS] FILE [FILE ...] LATENT_DIM KAPPA
 # All three accept --added-noise-level N and --single-precision (default) or --double-precision.
+# Kappa scans and training accept --double-precision-ar for initialization and AR fitting.
 # Training also accepts --error-slope, --error-intercept, --runs-dir, --num-models,
 # --fit-iters and --no-posterior-average.
 
@@ -22,7 +23,8 @@ _kpms_slurm_job() {
         flag=${1%%=*}
         case "$flag" in
             --train-seconds|--stride|--added-noise-level) ;;
-            --single-precision|--double-precision)
+            --single-precision|--double-precision|--double-precision-ar)
+                [[ $task != pca || $flag != --double-precision-ar ]] || { echo "Invalid option: $1" >&2; return 2; }
                 [[ $1 == "$flag" ]] || { echo "Invalid option: $1" >&2; return 2; }
                 fit_options+=("$flag"); shift; continue ;;
             --error-slope|--error-intercept|--runs-dir|--num-models|--fit-iters)

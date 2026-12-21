@@ -92,11 +92,15 @@ class PreprocessingTests(unittest.TestCase):
 
     def test_model_cli_precision_is_scoped_to_the_command(self):
         def check_precision(sources, **options):
+            self.assertEqual(options.get("double_precision_ar", False), "--double-precision-ar" in flags)
             return str(jax_config.jax_enable_x64)
 
         self.addCleanup(jax_config.update, "jax_enable_x64", jax_config.jax_enable_x64)
         for command, name in ((cli, "fit_syllables"), (scan_cli, "scan_kappa"), (pca_cli, "check_pca")):
-            for flags, x64 in (([], False), (["--single-precision"], False), (["--double-precision"], True)):
+            cases = [([], False), (["--single-precision"], False), (["--double-precision"], True)]
+            if command is not pca_cli:
+                cases.append((["--double-precision-ar"], False))
+            for flags, x64 in cases:
                 with self.subTest(command=command.name, flags=flags), patch(
                     f"markolab_segment.cli.{name}", check_precision,
                 ):
@@ -105,6 +109,30 @@ class PreprocessingTests(unittest.TestCase):
                     self.assertEqual(result.exit_code, 0, result.output)
                     self.assertEqual(result.stdout.strip(), str(x64))
                     self.assertEqual(jax_config.jax_enable_x64, not x64)
+
+    def test_ar_precision_is_restored_before_checkpoint_load_and_on_failure(self):
+        options = dict(kappa=100, ar_kappa_factor=10, ar_iters=2, fit_iters=3,
+                       parallel=None, verbose=False, double_precision_ar=True)
+        stages = []
+
+        def record(stage, result):
+            stages.append((stage, jax_config.jax_enable_x64))
+            return result
+
+        self.kpms.load_config.side_effect = lambda project: record("config", {"anterior_idxs": np.array([1], np.int64)})
+        self.kpms.init_model.side_effect = lambda *a, **kw: record("init", {})
+        self.kpms.fit_model.side_effect = lambda *a, **kw: record("ar" if kw.get("ar_only") else "full", ({}, "m"))
+        iterations = iter([2, 5])
+        self.kpms.load_checkpoint.side_effect = lambda *a: record("load", ({}, {}, {}, next(iterations)))
+        with km.jax_precision(single_precision=True):
+            km._fit_model(self.kpms, self.project, {}, {}, {}, None, **options)
+            self.assertEqual(stages, [("config", True), ("init", True), ("ar", True),
+                                      ("load", False), ("full", False), ("load", False)])
+            self.assertEqual(self.kpms.init_model.call_args.kwargs["anterior_idxs"].dtype, np.int64)
+            self.kpms.fit_model.side_effect = RuntimeError("interrupted")
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                km._fit_model(self.kpms, self.project, {}, {}, {}, None, **options)
+            self.assertFalse(jax_config.jax_enable_x64)
 
     def test_estimate_only_counts_sampled_frames_without_starting_jax(self):
         frames = pd.DataFrame({"session_uuid": "mouse", "timestamp": np.arange(150) / 50,
@@ -217,13 +245,15 @@ class PreprocessingTests(unittest.TestCase):
             self.assertEqual(partial.stage.tolist(), ["kappa-100.0"])
             self.assertEqual(partial.process_peak_gib.tolist(), [2])
             with self.assertLogs(km.logger, "INFO") as log:
-                run = km.scan_kappa(self.source, kappas=[100, 200], latent_dim=8)
+                run = km.scan_kappa(self.source, kappas=[100, 200], latent_dim=8, double_precision_ar=True)
         rows = pd.read_csv(run / "gpu_memory.csv")
         self.assertEqual(rows.stage.tolist(), ["kappa-100.0", "kappa-200.0"])
         self.assertEqual(rows.process_peak_gib.tolist(), [3, 4])
         self.assertTrue((rows.training_frames == 123).all())
         self.assertTrue((rows.latent_dim == 8).all())
         self.assertTrue((rows.jax_precision == "float32").all())
+        self.assertTrue((rows.ar_precision == "float64").all())
+        self.assertTrue((pd.read_csv(run / "summary.csv").ar_precision == "float64").all())
         self.assertTrue(rows.parallel_message_passing.all())
         self.assertIn("--reference-peak 123 4.000 --reference-latent-dim 8", "\n".join(log.output))
 
@@ -248,7 +278,7 @@ class PreprocessingTests(unittest.TestCase):
             figure.subplots(1, 2)
             self.kpms.plot_kappa_scan.return_value = figure, [5, 10]
             with self.subTest(flags=flags), patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
-                km, "_prepare_model", return_value=(config, {}, {}, None),
+                km, "_prepare_model", return_value=(config, {"Y": np.zeros(1, dtype=np.float32)}, {}, None),
             ) as model, patch.object(km, "_fit_model"):
                 result = CliRunner().invoke(scan_cli, [
                     "--kappa=100", "--kappa=1000", "--stride=2", "--skip-start-seconds=0",

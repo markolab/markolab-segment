@@ -39,7 +39,8 @@ def replay(path, updates):
         start = h["model_snapshots/0"]
         x = start["states/x"][:]
         z = start["states/z"][:]
-        mask = h["data/mask"][:]
+        # Mixed-precision fits save the original float32 mask alongside float64 AR states.
+        mask = h["data/mask"][:].astype(x.dtype, copy=False)
         params = {k: start["params"][k][:] for k in ("Ab", "Q", "pi", "betas")}
         hyper = {k: {name: v[()] for name, v in start["hypparams"][k].items()}
                  for k in ("ar_hypparams", "trans_hypparams")}

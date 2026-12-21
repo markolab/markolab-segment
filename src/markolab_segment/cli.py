@@ -295,6 +295,9 @@ def _sampler_options(command):
                            help="Initial model seed; multiple fits use consecutive seeds.")(command)
     command = click.option("--ar-only", is_flag=True,
                            help="Use the AR-HMM for fitting and labeling.")(command)
+    command = click.option("--double-precision-ar", is_flag=True,
+                           help="Use float64 for initialization and AR fitting. Full fitting and labeling "
+                                "keep the selected precision (default float32).")(command)
     command = click.option("--serial", is_flag=True,
                            help="Use less GPU memory by disabling parallel message passing.")(command)
     return click.option("--ar-kappa-factor", type=click.FloatRange(min=0, min_open=True),
