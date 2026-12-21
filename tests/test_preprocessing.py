@@ -71,6 +71,7 @@ class PreprocessingTests(unittest.TestCase):
                         self.assertEqual(recipe["sources"], [str(Path(path).resolve()) for path in inputs])
                         self.assertEqual(recipe["coordinate_scale"], 1000 if root else 1)
                         self.assertEqual(recipe["interpolate_gap_frames"], 5)
+                        self.assertEqual(recipe["min_segment_frames"], 25)
                         self.assertEqual(recipe["skip_start_seconds"], 1)
         self.assertTrue(labels.parent.is_dir())
 
@@ -78,7 +79,7 @@ class PreprocessingTests(unittest.TestCase):
         paths = [self.source, self.project / "other.parquet"]
         self.metrics["source"] = [str(path) for path in paths]
         (self.project / "fit_metrics.json").write_text(json.dumps(self.metrics))
-        km._save_preprocessing(self.project, None, fps=90, stride=3, sources=paths)
+        km._save_preprocessing(self.project, None, fps=90, stride=3, sources=paths, min_segment_frames=10)
         with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
             km, "_prepare_recordings", side_effect=StopAfterPreparation,
         ) as prepare:
@@ -89,6 +90,7 @@ class PreprocessingTests(unittest.TestCase):
                 km.fit_syllables(paths, apply_checkpoint=self.project)
             self.assertEqual(prepare.call_args.args[0], paths)
             self.assertEqual((prepare.call_args.kwargs["fps"], prepare.call_args.kwargs["stride"]), (90, 3))
+            self.assertEqual(prepare.call_args.kwargs["min_segment_frames"], 10)
             self.assertNotIn("sources", prepare.call_args.kwargs)
 
     def test_model_cli_precision_is_scoped_to_the_command(self):
@@ -235,10 +237,10 @@ class PreprocessingTests(unittest.TestCase):
         inputs = [self.source, other, last]
         options = dict(bodyparts=["nose"], fps=10, skip_start_seconds=0, since=datetime(2026, 9, 5))
         keys, _, training, _, _, scores, *_ = km._prepare_recordings(
-            [*inputs, self.project / "never-opened.parquet"], max_frames=65, **options,
+            [*inputs, self.project / "never-opened.parquet"], max_frames=75, **options,
         )
-        self.assertEqual(keys.session_uuid.tolist(), ["a"] * 48 + ["b"] * 17)
-        self.assertEqual(list(map(len, training.values())), [50, 15])
+        self.assertEqual(keys.session_uuid.tolist(), ["a"] * 48 + ["b"] * 27)
+        self.assertEqual(list(map(len, training.values())), [50, 25])
         for key, pose in training.items():
             self.assertEqual(len(scores[key]), len(pose))
         _, _, training, *_ = km._prepare_recordings(inputs, max_frames=0, **options)
@@ -388,6 +390,7 @@ class PreprocessingTests(unittest.TestCase):
         self.assertEqual(options["coordinate_scale"], 1)
         self.assertEqual(options["since"], datetime(2026, 9, 10))
         self.assertEqual(options["interpolate_gap_frames"], 0)
+        self.assertEqual(options["min_segment_frames"], 10)
         self.assertEqual(options["skip_start_seconds"], 0)
 
     def test_cli_legacy_timing_from_fit_metrics_or_explicit_options(self):
@@ -403,6 +406,7 @@ class PreprocessingTests(unittest.TestCase):
                     CliRunner().invoke(cli, [*args, *extra], catch_exceptions=False)
                 self.assertEqual(prepare.call_args.kwargs["interpolate_gap_frames"], gap)
                 self.assertEqual(prepare.call_args.kwargs["skip_start_seconds"], skip)
+                self.assertEqual(prepare.call_args.kwargs["min_segment_frames"], 10)
 
     def test_training_bouts_do_not_merge_across_sequence_boundaries(self):
         def durations(states):

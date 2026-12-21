@@ -394,7 +394,7 @@ def cli(sources, verbose, single_precision, **options):
     """Fit a shared Keypoint-MoSeq model across the input Parquet files and write frame-level syllables."""
     if options["apply_checkpoint"]:
         context = click.get_current_context()
-        for option in ("interpolate_gap_frames", "skip_start_seconds", "num_models"):
+        for option in ("interpolate_gap_frames", "skip_start_seconds", "min_segment_frames", "num_models"):
             if context.get_parameter_source(option) == click.core.ParameterSource.DEFAULT:
                 options.pop(option)  # Reuse the checkpoint's preprocessing and selected model.
     _run(fit_syllables, sources, verbose, options, single_precision)

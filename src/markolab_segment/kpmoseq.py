@@ -80,7 +80,7 @@ DEFAULT_STRIDE = 1
 DEFAULT_NUM_MODELS = 5
 DEFAULT_INTERPOLATE_GAP_FRAMES = 5
 DEFAULT_SKIP_START_SECONDS = 1
-MIN_SEGMENT_FRAMES = 10
+MIN_SEGMENT_FRAMES = 25
 NAN_WARNING_THRESHOLD = 0.10
 GAP_FACTOR = 2.5
 AR_KAPPA_FACTOR = 10.0
@@ -1888,6 +1888,8 @@ def fit_syllables(
         if [str(path.resolve()) for path in saved_paths] != source_paths:
             raise ValueError("Provide the same input Parquet files in the same order as the completed fit.")
         recording_options["coordinate_scale"] = metrics.get("coordinate_scale", 1.0)
+        # Older fits without a saved cutoff used a ten-frame minimum.
+        recording_options.setdefault("min_segment_frames", 10)
         recipe_path = project / "preprocessing.json"
         if recipe_path.exists():
             recipe = json.loads(recipe_path.read_text())

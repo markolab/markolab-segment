@@ -37,8 +37,8 @@ class StabilityTests(unittest.TestCase):
         frames.loc[40:99, "right_ear_confidence"] = .2
         frames.loc[200, "left_hip_y_mm"] = 100.
         frames.loc[310, [f"{p}_x_mm" for p in km.BODY_PARTS]] = np.nan
-        short = self.frames(np.arange(6), "short")
-        missing = self.frames(np.arange(15), "absent")
+        short = self.frames(np.arange(24), "short")
+        missing = self.frames(np.arange(25), "absent")
         missing["left_ear_confidence"] = 0
         pd.concat([frames, short, missing]).to_parquet(self.source, index=False)
         before = self.source.read_bytes()
@@ -54,7 +54,7 @@ class StabilityTests(unittest.TestCase):
         self.assertEqual(info["training_frames"], 350)
         self.assertEqual(info["all_missing_frames"], 1)
         self.assertEqual(info["multiple_missing_frames"], 1)
-        self.assertAlmostEqual(info["missing_fraction_by_landmark"]["right_ear"], 61 / 371)
+        self.assertAlmostEqual(info["missing_fraction_by_landmark"]["right_ear"], 61 / 399)
         self.assertAlmostEqual(info["fractions_shorter_than_seconds"]["0.5"], 2 / 3)
         events = pd.read_csv(run / "review.csv")
         self.assertEqual(set(events.kind), {"jump", "near_stationary", "missing"})
