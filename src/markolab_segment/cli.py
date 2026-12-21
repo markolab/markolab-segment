@@ -385,6 +385,9 @@ def cli(sources, verbose, single_precision, **options):
 @_sampler_options
 @click.option("--train-seconds", type=click.FloatRange(min=0), default=SCAN_TRAIN_SECONDS,
               help="Training clip length per recording half. Use 0 for all usable frames.")
+@click.option("--max-frames", type=click.IntRange(min=0), default=0,
+              help="Read the first N matching rows across all files before trimming and stride. "
+                   "Also cap model frames after filling gaps. Use 0 for all rows.")
 @click.option("--output", type=click.Path(file_okay=False, path_type=Path),
               help="Alias for --runs-dir.")
 @click.option("--kappa", "kappas", multiple=True, default=SCAN_KAPPAS,

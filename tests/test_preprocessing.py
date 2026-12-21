@@ -222,6 +222,28 @@ class PreprocessingTests(unittest.TestCase):
                 self.assertAlmostEqual(recipe["fps"], fps)
                 self.assertEqual(recipe["stride"], 2)
 
+    def test_scan_frame_cap_is_shared_across_files_and_includes_bridged_gaps(self):
+        ticks = np.delete(np.arange(50), [5, 6])
+        frames = pd.DataFrame({"session_uuid": "a", "timestamp": ticks / 10,
+                               "start_time": datetime(2026, 9, 10),
+                               "nose_x_mm": ticks, "nose_y_mm": 2., "nose_z_mm": 3., "nose_confidence": .9})
+        other = self.project / "other.parquet"
+        frames.assign(start_time=datetime(2026, 9, 1)).to_parquet(self.source)
+        frames.to_parquet(other, row_group_size=10)
+        last = self.project / "last.parquet"
+        frames.assign(session_uuid="b").to_parquet(last)
+        inputs = [self.source, other, last]
+        options = dict(bodyparts=["nose"], fps=10, skip_start_seconds=0, since=datetime(2026, 9, 5))
+        keys, _, training, _, _, scores, *_ = km._prepare_recordings(
+            [*inputs, self.project / "never-opened.parquet"], max_frames=65, **options,
+        )
+        self.assertEqual(keys.session_uuid.tolist(), ["a"] * 48 + ["b"] * 17)
+        self.assertEqual(list(map(len, training.values())), [50, 15])
+        for key, pose in training.items():
+            self.assertEqual(len(scores[key]), len(pose))
+        _, _, training, *_ = km._prepare_recordings(inputs, max_frames=0, **options)
+        self.assertEqual(list(map(len, training.values())), [50, 50])
+
     def test_scan_saves_cumulative_gpu_peaks_after_each_candidate(self):
         from matplotlib.figure import Figure
 

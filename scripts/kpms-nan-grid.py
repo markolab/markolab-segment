@@ -46,12 +46,16 @@ def main():
                         help=f"Added noise half-width (default {', '.join(map(str, DEFAULT_NOISE_LEVELS))})")
     parser.add_argument("--scale", type=float, action="append", help="Coordinate multiplier (default 1, 10, 100, 1000)")
     parser.add_argument("--precision", choices=PRECISIONS, action="append", help="Default all three modes")
+    parser.add_argument("--max-frames", type=int, default=12_000,
+                        help="First input frames across all files before trimming (default 12000, 0 for all)")
     parser.add_argument("--tmp-dir", type=Path, help="Parent of a fresh test directory (default system temp)")
     parser.add_argument("--keep-checkpoints", action="store_true", help="Retain large HDF5 files for replay")
     parser.add_argument("--dry-run", action="store_true", help="Print the scan commands without running them")
     args, scan = parser.parse_known_args()
     if not scan:
         parser.error("Provide the input Parquet file(s).")
+    if args.max_frames < 0:
+        parser.error("--max-frames must be nonnegative.")
     if any(not math.isfinite(v) or v < 0 for v in args.noise or []):
         parser.error("Noise levels must be finite and nonnegative.")
     if any(not math.isfinite(v) or v <= 0 for v in args.scale or []):
@@ -68,6 +72,7 @@ def main():
     src = Path(__file__).resolve().parents[1] / "src"
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(src), env.get("PYTHONPATH"))))
     env.setdefault("JAX_PLATFORMS", "cuda")
+    env.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
     if env["JAX_PLATFORMS"] == "cuda":
         env.pop("LD_LIBRARY_PATH", None)  # Match the PACE scan wrapper.
     if not args.dry_run:
@@ -79,7 +84,7 @@ def main():
     for i, (noise, scale, precision) in enumerate(grid, 1):
         name = f"{i:02d}_noise-{noise:g}_scale-{scale:g}_{precision}"
         cmd = ["markolab-segment-kappa-scan", "--continue-on-nan", "--added-noise-level", str(noise),
-               "--coordinate-scale", str(scale), PRECISIONS[precision], *scan]
+               "--coordinate-scale", str(scale), PRECISIONS[precision], "--max-frames", str(args.max_frames), *scan]
         if args.dry_run:
             print(shlex.join(cmd))
             continue
@@ -98,13 +103,14 @@ def main():
         results = collect(directory, result.returncode)
         with (root / "results.csv").open("a", newline="") as stream:
             writer = csv.DictWriter(stream, ["trial", "added_noise_level", "coordinate_scale", "noise_input_units",
-                                             "precision", "kappa", "ar_kappa", "training_frames", "status",
+                                             "precision", "kappa", "ar_kappa", "max_frames", "training_frames", "status",
                                              "failed_stage", "error", "process_peak_gib"])
             if i == 1:
                 writer.writeheader()
             for row in results:
                 writer.writerow(dict(trial=name, added_noise_level=noise, coordinate_scale=scale,
-                                     noise_input_units=noise / scale, precision=precision, **row))
+                                     noise_input_units=noise / scale, precision=precision,
+                                     max_frames=args.max_frames, **row))
         statuses = [r["status"] for r in results]
         print(f"  {statuses.count('passed')} passed, {statuses.count('sampler_nan')} NaN, "
               f"{statuses.count('error')} errors", flush=True)

@@ -250,13 +250,15 @@ def _prepare_recordings(
     size_normalize=False, subject_key=SUBJECT_KEY, treatment_key=TREATMENT_KEY,
     vehicle_label=VEHICLE_LABEL, size_factors=None, exclude_subjects=(),
     confidence_template=CONFIDENCE_TEMPLATE, confidence_threshold=CONFIDENCE_THRESHOLD,
-    movie_include_tail=False,
+    movie_include_tail=False, max_frames=0,
     selected_sessions=None, require_all_landmarks=True, clip_frame_counts=None,
 ):
     if fps is not None and (not np.isfinite(fps) or fps <= 0):
         raise ValueError("Provide a finite positive source frame rate.")
     if not isinstance(stride, (int, np.integer)) or stride < 1:
         raise ValueError("Provide a positive integer stride.")
+    if not isinstance(max_frames, (int, np.integer)) or max_frames < 0:
+        raise ValueError("Frame limit must be a nonnegative integer.")
     if not np.isfinite(coordinate_scale) or coordinate_scale <= 0:
         raise ValueError("Coordinate scale must be finite and positive.")
     logger.info("Coordinate scale: %.6g model units per input unit", coordinate_scale)
@@ -312,6 +314,13 @@ def _prepare_recordings(
         filters.append((session_key, "in", list(selected_sessions)))
     logger.debug("Reading %d Parquet columns with filter %s", len(read_columns), filters)
     batches = []
+    if max_frames:
+        import pyarrow.dataset as ds
+        from pyarrow.parquet import filters_to_expression
+
+        logger.info("Limiting scan to the first %d matching input frames across files", max_frames)
+        remaining_rows = max_frames
+        selection = filters_to_expression(filters) if filters else None
     for path in _parquet_paths(source):
         logger.info("Reading recordings from %s", path)
         missing = sorted(set(required) - set(read_schema(path).names))
@@ -320,8 +329,19 @@ def _prepare_recordings(
                 set(missing) & set(confidence_columns)
             ) else ""
             raise ValueError(f"{path}: Missing Parquet columns: {', '.join(missing)}.{hint}")
-        batches.append(pd.read_parquet(path, engine="pyarrow", columns=read_columns, filters=filters or None))
+        if max_frames:
+            table = ds.dataset(path, format="parquet").head(
+                remaining_rows, columns=read_columns, filter=selection, batch_size=min(remaining_rows, 65_536),
+                batch_readahead=0, fragment_scan_options=ds.ParquetFragmentScanOptions(pre_buffer=False),
+            )
+            batches.append(table.to_pandas())
+        else:
+            batches.append(pd.read_parquet(path, engine="pyarrow", columns=read_columns, filters=filters or None))
         logger.debug("Selected %d rows from %s", len(batches[-1]), path)
+        if max_frames:
+            remaining_rows -= len(batches[-1])
+            if not remaining_rows:
+                break
     frames = batches[0].reset_index(drop=True) if len(batches) == 1 else pd.concat(batches, ignore_index=True)
     del batches
     if frames.empty:
@@ -397,6 +417,7 @@ def _prepare_recordings(
     skipped_short = skipped_missing = 0
     skipped_warmup = 0
     bridged_gaps = 0
+    remaining_frames = max_frames
     for recording, (session, group) in enumerate(recordings):
         if session in excluded_sessions:
             continue
@@ -447,6 +468,11 @@ def _prepare_recordings(
         clip_centers = times[0] + span * np.array([0.25, 0.75])
 
         for index, (start, stop) in enumerate(zip(bounds[:-1], bounds[1:])):
+            if max_frames:
+                # Interpolated gaps can add model frames beyond the Parquet row count.
+                if remaining_frames < min_segment_frames:
+                    break
+                stop = min(stop, frame_numbers.searchsorted(frame_numbers[start] + remaining_frames * stride))
             segment = slice(start, stop)
             segment_frames = frame_numbers[segment]
             sampled_times, display_pose, label_indices, sampled_scores = _sample_segment(
@@ -461,6 +487,8 @@ def _prepare_recordings(
                 skipped_missing += 1
                 continue
             key = f"recording_{recording}_segment_{index}"
+            if max_frames:
+                remaining_frames -= len(pose)
             segments[key] = (pose, rows[segment], label_indices)
             if movie_include_tail:
                 display_coordinates[key] = display_pose
