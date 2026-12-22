@@ -318,6 +318,22 @@ def diagnostics_cli(sources, verbose, **options):
     _run(diagnose_stability, sources, verbose, options)
 
 
+@click.command()
+@click.argument("run", type=click.Path(exists=True, path_type=Path))
+@click.option("--model-fps", type=click.FloatRange(min=0, min_open=True),
+              help="Sampled rate after stride. Defaults to the rate saved in the run.")
+@click.option("--ar-iters", type=click.IntRange(min=0),
+              help="Last AR iteration when unavailable in fit_metrics.json.")
+@click.option("--runs-dir", type=click.Path(file_okay=False, path_type=Path),
+              help="Parent for a new report. Defaults to the directory containing the run.")
+@click.option("--verbose", is_flag=True)
+def diversity_cli(run, verbose, **options):
+    """Track syllable diversity across all snapshots in a fit, kappa scan or checkpoint.h5 on CPU."""
+    from .diversity import diagnose_diversity
+
+    _run(diagnose_diversity, run, verbose, options)
+
+
 def _sampler_options(command):
     command = click.option("--seed", type=click.IntRange(min=0, max=2**32 - 1), default=0,
                            help="Initial model seed; multiple fits use consecutive seeds.")(command)
