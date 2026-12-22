@@ -140,6 +140,10 @@ def merge_cli(sources, verbose, **options):
 
 
 def _run(command, source, verbose, options, single_precision=None):
+    # --double-precision-ar alone selects mixed precision, including in the NaN grid.
+    if (options.get("double_precision_ar") and
+            click.get_current_context().get_parameter_source("single_precision") == click.core.ParameterSource.DEFAULT):
+        single_precision = True
     os.environ.setdefault("MPLBACKEND", "Agg")
     stderr = sys.stderr
     handler = logging.StreamHandler(stderr)
@@ -259,8 +263,8 @@ def _recording_options(command):
         click.option("--nan-warning-threshold", type=click.FloatRange(min=0, max=1),
                      default=NAN_WARNING_THRESHOLD,
                      help="Warn when a landmark is missing in more than this fraction of a training clip."),
-        click.option("--single-precision/--double-precision", default=True,
-                     help="Use JAX float32 or float64. Choose double precision for older float64 checkpoints."),
+        click.option("--single-precision/--double-precision", default=False,
+                     help="Use JAX float32 or float64 for modeling and labeling."),
     )
     for option in reversed(options):
         command = option(command)
@@ -320,8 +324,8 @@ def _sampler_options(command):
     command = click.option("--ar-only", is_flag=True,
                            help="Use the AR-HMM for fitting and labeling.")(command)
     command = click.option("--double-precision-ar", is_flag=True,
-                           help="Use float64 for initialization and AR fitting. Full fitting and labeling "
-                                "keep the selected precision (default float32).")(command)
+                           help="Use float64 for initialization and AR fitting, then float32 for full fitting "
+                                "and labeling unless --double-precision is explicit.")(command)
     command = click.option("--serial", is_flag=True,
                            help="Use less GPU memory by disabling parallel message passing.")(command)
     return click.option("--ar-kappa-factor", type=click.FloatRange(min=0, min_open=True),

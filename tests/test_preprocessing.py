@@ -100,9 +100,10 @@ class PreprocessingTests(unittest.TestCase):
 
         self.addCleanup(jax_config.update, "jax_enable_x64", jax_config.jax_enable_x64)
         for command, name in ((cli, "fit_syllables"), (scan_cli, "scan_kappa"), (pca_cli, "check_pca")):
-            cases = [([], False), (["--single-precision"], False), (["--double-precision"], True)]
+            cases = [([], True), (["--single-precision"], False), (["--double-precision"], True)]
             if command is not pca_cli:
                 cases.append((["--double-precision-ar"], False))
+                cases.append((["--double-precision-ar", "--double-precision"], True))
             for flags, x64 in cases:
                 with self.subTest(command=command.name, flags=flags), patch(
                     f"markolab_segment.cli.{name}", check_precision,

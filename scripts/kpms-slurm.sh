@@ -2,9 +2,9 @@
 # make_kpmoseq_pca        [--train-seconds N] [--stride N] FILE [FILE ...]
 # make_kpmoseq_kappa_scan [--train-seconds N] [--stride N] FILE [FILE ...] LATENT_DIM
 # make_kpmoseq_train      [OPTIONS] FILE [FILE ...] LATENT_DIM KAPPA
-# Defaults are stride 2, single precision and added noise 0.001. Override with
+# Defaults are stride 2, double precision and added noise 0.001. Override with
 # --stride N, --single-precision or --double-precision, --added-noise-level N or --coordinate-scale N.
-# Kappa scans and training accept --double-precision-ar for initialization and AR fitting,
+# Kappa scans and training accept --double-precision-ar for float64 AR then float32 SLDS,
 # and --large-gpu to request only GPUs with at least 80 GB.
 # Training also accepts --error-slope, --error-intercept, --runs-dir, --num-models,
 # --fit-iters, --apply-batch-size N (default 16 segments) and --no-posterior-average.
@@ -17,6 +17,7 @@ _kpms_slurm_job() {
     local task=$1
     shift
     local stride=2 train_seconds=0 apply_batch_size=16 flag value cmd
+    local precision=--double-precision
     local large_gpus='H200|H100|A100-80GB'
     # Exclude V100-32GB because CUDA 13 dropped support for Volta.
     local gpu_constraint="$large_gpus|A100-40GB|L40S"
@@ -32,6 +33,7 @@ _kpms_slurm_job() {
             --single-precision|--double-precision|--double-precision-ar)
                 [[ $task != pca || $flag != --double-precision-ar ]] || { echo "Invalid option: $1" >&2; return 2; }
                 [[ $1 == "$flag" ]] || { echo "Invalid option: $1" >&2; return 2; }
+                precision=
                 fit_options+=("$flag"); shift; continue ;;
             --error-slope|--error-intercept|--runs-dir|--num-models|--fit-iters|--apply-batch-size)
                 [[ $task == train ]] || { echo "$flag requires the train wrapper" >&2; return 2; } ;;
@@ -80,6 +82,7 @@ _kpms_slurm_job() {
             set -- "${@:1:$(($# - 2))}" ;;
     esac
 
+    [[ -z $precision ]] || fit_options+=("$precision")
     model+=(--skip-start-seconds=1 --interpolate-gap-frames=5
             --train-seconds="$train_seconds" --stride="$stride" "${fit_options[@]}" -- "$@")
     # Quote each job argument, then escape it for create-slurm's double-quoted --wrap.
