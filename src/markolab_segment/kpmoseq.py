@@ -1140,10 +1140,35 @@ def _report_sampler_nans(stage, kappa=None):
             raise SamplerNaNError(f"{description} stopped because the sampler encountered NaNs.", stage=stage) from exc
 
 
+def _scan_counts(project, kappa, stage, stage_kappa, iteration, model, data):
+    from .diversity import _occupancy
+
+    states = np.asarray(model["states"]["z"])
+    # z starts after the AR history, and each batch row can have trailing padding.
+    valid = np.asarray(data["mask"])[:, -states.shape[1]:] > 0
+    stats = _occupancy(np.bincount(states[valid]))
+    counts = dict(syllables_used=stats["occupied"], common_syllables=stats["common"],
+                  effective_syllables=stats["effective"], top5_fraction=stats["top5_fraction"])
+    log = logger.warning if stats["top5_fraction"] >= .9 else logger.info
+    log("Candidate %.6g, %s kappa %.6g at iteration %d: %d syllables used, %d common (>=0.5%%), "
+        "%.2f effective, top five cover %.2f%% of frames",
+        kappa, stage, stage_kappa, iteration, stats["occupied"], stats["common"], stats["effective"],
+        100 * stats["top5_fraction"])
+    # Keep completed stages even if the next fit fails or the job times out.
+    row = dict(kappa=kappa, stage=stage, stage_kappa=stage_kappa, iteration=iteration,
+               frames=stats["frames"], **counts)
+    with (project / "syllable_counts.csv").open("a", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=row)
+        if stream.tell() == 0:
+            writer.writeheader()
+        writer.writerow(row)
+    return counts
+
+
 def _fit_model(
     kpms, project, config, data, metadata, pca, *, kappa, ar_kappa_factor,
     ar_iters, fit_iters, parallel, verbose, ar_only=False, model_name=None, save_every=-1,
-    seed=0, double_precision_ar=False,
+    seed=0, double_precision_ar=False, scan_stats=None,
 ):
     ar_kappa = kappa if ar_only else kappa * ar_kappa_factor
     if not all(np.isfinite(value) and value > 0 for value in (kappa, ar_kappa)):
@@ -1170,6 +1195,11 @@ def _fit_model(
     model, _, _, iteration = kpms.load_checkpoint(project, name)
     if iteration != ar_iters:
         raise ValueError(f"AR fit stopped at iteration {iteration} of {ar_iters}.")
+    if scan_stats is not None:
+        counts = _scan_counts(project, kappa, "AR", ar_kappa, iteration, model, data)
+        scan_stats.update({f"ar_{key}": value for key, value in counts.items()})
+        if ar_only:
+            scan_stats.update(counts)
     if ar_only:
         return model
 
@@ -1185,6 +1215,8 @@ def _fit_model(
     if iteration != last_iter:
         raise ValueError(f"Full fit stopped at iteration {iteration} of {last_iter}.")
     logger.info("Full-model checkpoint verified at iteration %d", iteration)
+    if scan_stats is not None:
+        scan_stats.update(_scan_counts(project, kappa, "SLDS", kappa, iteration, model, data))
     return model
 
 
@@ -2128,7 +2160,7 @@ def scan_kappa(
     error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT,
     added_noise_level=ADDED_NOISE_LEVEL, seed=0, continue_on_nan=False, **recording_options,
 ):
-    """Compare syllable durations and return the timestamped run directory."""
+    """Compare syllable durations and diversity and return the timestamped run directory."""
     sources = _parquet_paths(source)
     if output is not None and runs_dir is not None:
         raise ValueError("Specify either the runs directory or its output alias.")
@@ -2167,14 +2199,16 @@ def scan_kappa(
         logger.info("Scan candidate %d/%d: kappa %.6g", index, len(kappas), kappa)
         name = f"{prefix}-{kappa}"
         error = stage = ""
+        stats = {"kappa": kappa}
         try:
             _fit_model(
                 kpms, project, config, data, metadata, pca, kappa=kappa,
                 ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
                 parallel=parallel, verbose=verbose, ar_only=ar_only,
                 model_name=name, save_every=5, seed=seed, double_precision_ar=double_precision_ar,
+                scan_stats=stats,
             )
-            completed.append(kappa)
+            completed.append(stats)
         except SamplerNaNError as exc:
             if not continue_on_nan:
                 raise
@@ -2193,7 +2227,7 @@ def scan_kappa(
     if not completed:
         logger.warning("All candidates encountered NaNs. See %s", project / "fit_status.csv")
         return project
-    kappas = completed
+    kappas = [row["kappa"] for row in completed]
     figure, median_frames = kpms.plot_kappa_scan(kappas, project, prefix)
     durations = np.asarray(median_frames) / model_fps
     summary = pd.DataFrame({
@@ -2218,7 +2252,7 @@ def scan_kappa(
         "median_duration_seconds": durations,
         "target_duration_seconds": target_duration,
         "distance_to_target_seconds": np.abs(durations - target_duration),
-    })
+    }).merge(pd.DataFrame(completed), on="kappa")
     # Keypoint-MoSeq draws both duration panels in model frames.
     for ax, label in zip(figure.axes, ("Median duration (s)", "Final median duration (s)")):
         ax.yaxis.set_major_formatter(lambda frames, _: f"{frames / model_fps:.3g}")

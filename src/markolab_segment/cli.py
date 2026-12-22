@@ -445,7 +445,13 @@ def cli(sources, verbose, single_precision, **options):
 @click.option("--fit-iters", type=click.IntRange(min=1), default=SCAN_FIT_ITERS,
               help="Additional full-model iterations per candidate.")
 def scan_cli(sources, verbose, single_precision, **options):
-    """Compare candidate kappas across the input Parquet files and report median syllable durations in seconds."""
+    """Compare median duration (seconds) and syllable diversity across kappas.
+
+    syllable_counts.csv records each completed AR and SLDS stage. summary.csv
+    ranks completed candidates by duration and includes AR and final counts.
+    Common syllables cover at least 0.5% of frames each. A warning flags
+    top-five coverage of 90% or more.
+    """
     _run(scan_kappa, sources, verbose, options, single_precision)
 
 

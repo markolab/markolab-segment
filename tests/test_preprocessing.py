@@ -283,6 +283,44 @@ class PreprocessingTests(unittest.TestCase):
         self.assertTrue(rows.parallel_message_passing.all())
         self.assertIn("--reference-peak 123 4.000 --reference-latent-dim 8", "\n".join(log.output))
 
+    def test_scan_counts_valid_syllables_at_each_completed_stage(self):
+        from matplotlib.figure import Figure
+
+        prepared = (None, {}, {"clip": np.zeros((10, 4, 3))}, km.BODY_PARTS, None, {}, {}, 100.)
+        config = {**self.kpms.load_config.return_value, "cen_hypparams": {"sigmasq_loc": 1.},
+                  "error_estimator": {"slope": -1., "intercept": .5}}
+        # Two AR lags, one internal gap and one padded frame.
+        data = {"Y": np.zeros(1), "mask": np.array([[1, 1, 1, 1, 0, 1, 1, 1, 1, 0]])}
+        ar = ({"states": {"z": [[0, 1, -1, 2, 3, 4, 5, 99]]}}, data, {}, 2)
+        full = ({"states": {"z": [[0] * 8]}}, data, {}, 5)
+        self.kpms.fit_model.return_value = {}, "model"
+        self.kpms.load_checkpoint.side_effect = [
+            ar, full, ar, km.SamplerNaNError("failed", stage="Full-model fit"), ar, ar,
+        ]
+        self.kpms.plot_kappa_scan.side_effect = [(Figure(), [10]), (Figure(), [5, 10])]
+        with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
+            km, "_prepare_recordings", return_value=prepared,
+        ), patch.object(km, "_prepare_model", return_value=(config, data, {}, None)), self.assertLogs(
+            km.logger, "INFO",
+        ) as log:
+            run = km.scan_kappa(self.source, kappas=[100, 200], ar_iters=2, fit_iters=3, continue_on_nan=True)
+            only = km.scan_kappa(self.source, kappas=[100, 200], ar_iters=2, ar_only=True)
+        rows = pd.read_csv(run / "syllable_counts.csv")
+        self.assertEqual(rows.stage.tolist(), ["AR", "SLDS", "AR"])
+        self.assertEqual(rows.kappa.tolist(), [100, 100, 200])
+        self.assertEqual(rows.stage_kappa.tolist(), [1000, 100, 2000])
+        self.assertEqual(rows.frames.tolist(), [6, 6, 6])
+        self.assertEqual(rows.syllables_used.tolist(), [6, 1, 6])
+        self.assertTrue(any(r.levelname == "WARNING" and "top five cover 100.00%" in r.getMessage()
+                            for r in log.records))
+        summary = pd.read_csv(run / "summary.csv")
+        self.assertEqual(summary.kappa.tolist(), [100])
+        self.assertEqual(summary.ar_common_syllables.tolist(), [6])
+        self.assertAlmostEqual(summary.ar_top5_fraction[0], 5 / 6)
+        self.assertEqual(summary.effective_syllables.tolist(), [1])
+        self.assertEqual(pd.read_csv(only / "syllable_counts.csv").stage.tolist(), ["AR", "AR"])
+        self.assertEqual(pd.read_csv(only / "summary.csv").syllables_used.tolist(), [6, 6])
+
     def test_scan_continues_only_on_requested_sampler_nans(self):
         from matplotlib.figure import Figure
 
