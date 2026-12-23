@@ -38,12 +38,13 @@ class SlurmTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         slurm = proc.stdout.rstrip("\0").split("\0")
         self.assertEqual(slurm[0], "create-slurm")
-        self.assertEqual(slurm[slurm.index("--ngpus") + 1], "1")
+        self.assertEqual(slurm[slurm.index("--ngpus") + 1], "0" if task == "pca" else "1")
         self.assertEqual(slurm.count("--ncpus"), 1)
         self.assertEqual(slurm[slurm.index("--ncpus") + 1], "4")
         # Undo create-slurm's outer double-quoted --wrap without executing shell input.
         command = shlex.split(re.sub(r'\\([\\$"\x60])', r'\1', slurm[-1]))
-        self.assertEqual(command[:5], ["exec", "env", "-u", "LD_LIBRARY_PATH", "JAX_PLATFORMS=cuda"])
+        platform = "cpu" if task == "pca" else "cuda"
+        self.assertEqual(command[:5], ["exec", "env", "-u", "LD_LIBRARY_PATH", f"JAX_PLATFORMS={platform}"])
         script, target = {"pca": ("markolab-segment-pca", pca_cli),
                           "kappa_scan": ("markolab-segment-kappa-scan", scan_cli),
                           "train": ("markolab-segment-train-kpms", cli)}[task]
@@ -54,13 +55,8 @@ class SlurmTests(unittest.TestCase):
         return params, slurm
 
     def test_shared_defaults(self):
-        large = {"H200", "H100", "A100-80GB"}
         for task in ("pca", "kappa_scan", "train"):
-            params, slurm = self.job(task, *self.files)
-            self.assertEqual(set(slurm[slurm.index("--constraint") + 1].split("|")),
-                             large | {"A100-40GB", "L40S", "V100-32GB"})
-            _, slurm = self.job(task, "--large-gpu", *self.files)
-            self.assertEqual(set(slurm[slurm.index("--constraint") + 1].split("|")), large)
+            params, _ = self.job(task, *self.files)
             self.assertEqual(params["stride"], 1)
             self.assertTrue(params["single_precision"])
             self.assertIsNone(params["latent_dim"])
@@ -68,6 +64,21 @@ class SlurmTests(unittest.TestCase):
         self.assertEqual(params["kappa"], 500000.)
         self.assertTrue(params["posterior_average"])
         self.assertEqual(params["apply_batch_size"], 100)
+
+    def test_pca_is_cpu_only(self):
+        _, slurm = self.job("pca", *self.files)
+        self.assertNotIn("--constraint", slurm)
+        self.assertEqual(slurm[slurm.index("--memory") + 1], "80GB")
+        self.job("pca", "--large-gpu", *self.files, fails=True)
+
+    def test_gpu_constraints(self):
+        large = {"H200", "H100", "A100-80GB"}
+        for task in ("kappa_scan", "train"):
+            _, slurm = self.job(task, *self.files)
+            self.assertEqual(set(slurm[slurm.index("--constraint") + 1].split("|")),
+                             large | {"A100-40GB", "L40S", "V100-32GB"})
+            _, slurm = self.job(task, "--large-gpu", *self.files)
+            self.assertEqual(set(slurm[slurm.index("--constraint") + 1].split("|")), large)
 
     def test_legacy_arguments_and_mixed_precision(self):
         params, _ = self.job("train", "--double-precision-ar", "--added-noise-level=.2",

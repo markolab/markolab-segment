@@ -7,7 +7,8 @@
 # Default GPU jobs use stride 1, float32, and uniform half-widths 0.001/0.10/0.001
 # for PCA/AR initialization/SLDS. --added-noise-level N overrides all three.
 # Use --ar-noise-level N for initialization alone, or --double-precision-ar for mixed precision.
-# Request one GPU with at least 32 GB and four CPUs. Use --large-gpu for 80 GB or more.
+# All jobs use four CPUs. Standalone PCA runs on CPU. Scans and training request
+# one GPU with at least 32 GB. Use --large-gpu for 80 GB or more.
 
 make_kpmoseq_pca()        { _kpms_slurm_job pca "$@"; }
 make_kpmoseq_kappa_scan() { _kpms_slurm_job kappa_scan "$@"; }
@@ -30,7 +31,7 @@ _kpms_slurm_job() {
             --continue-on-nan|--posterior-average|--no-posterior-average|--no-syllable-movies|--no-consensus-movies)
                 [[ $1 == "$flag" ]] || { echo "Invalid option: $1" >&2; return 2; }
                 case "$task:$flag" in
-                    *:--large-gpu) gpu_constraint=$large_gpus ;;
+                    kappa_scan:--large-gpu|train:--large-gpu) gpu_constraint=$large_gpus ;;
                     *:--single-precision|*:--double-precision) precision=$flag ;;
                     train:--no-syllable-movies) movies=0 ;;
                     train:--serial) apply_mode=--apply-serial; fit_options+=("$flag") ;;
@@ -91,8 +92,15 @@ _kpms_slurm_job() {
     [[ -z $latent ]] || fit_options+=("--latent-dim=$latent")
     [[ -z $kappa ]] || fit_options+=("--kappa=$kappa")
 
-    slurm=(--constraint "$gpu_constraint" --ngpus 1 --ncpus 4)
-    model=(exec env -u LD_LIBRARY_PATH JAX_PLATFORMS=cuda)
+    slurm=(--ncpus 4)
+    model=(exec env -u LD_LIBRARY_PATH)
+    if [[ $task == pca ]]; then
+        slurm+=(--ngpus 0)
+        model+=(JAX_PLATFORMS=cpu)
+    else
+        slurm+=(--constraint "$gpu_constraint" --ngpus 1)
+        model+=(JAX_PLATFORMS=cuda)
+    fi
     case "$task" in
         pca)
             slurm+=(--wall-time 1:00:00 --memory 80GB)
