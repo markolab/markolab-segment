@@ -14,11 +14,13 @@ from .kpmoseq import (
     ANTERIOR,
     APPLY_BATCH_SIZE,
     AR_KAPPA_FACTOR,
+    AR_NOISE_LEVEL,
     BODY_PARTS,
     CONFIDENCE_TEMPLATE,
     CONFIDENCE_THRESHOLD,
     COORDINATE_TEMPLATE,
     DEFAULT_INTERPOLATE_GAP_FRAMES,
+    DEFAULT_KAPPA,
     DEFAULT_NUM_MODELS,
     DEFAULT_SKIP_START_SECONDS,
     DEFAULT_STRIDE,
@@ -140,10 +142,6 @@ def merge_cli(sources, verbose, **options):
 
 
 def _run(command, source, verbose, options, single_precision=None):
-    # --double-precision-ar alone selects mixed precision, including in the NaN grid.
-    if (options.get("double_precision_ar") and
-            click.get_current_context().get_parameter_source("single_precision") == click.core.ParameterSource.DEFAULT):
-        single_precision = True
     os.environ.setdefault("MPLBACKEND", "Agg")
     stderr = sys.stderr
     handler = logging.StreamHandler(stderr)
@@ -255,15 +253,17 @@ def _recording_options(command):
                      help="Slope of the log10 confidence-to-error regression (SLDS noise prior)."),
         click.option("--error-intercept", type=float, default=ERROR_INTERCEPT,
                      help="Intercept of the log10 confidence-to-error regression (SLDS noise prior)."),
-        click.option("--added-noise-level", type=click.FloatRange(min=0), default=ADDED_NOISE_LEVEL,
-                     help="Uniform noise half-width in scaled coordinate units. "
-                          "Use 0 to disable. Checkpoint labeling reuses the saved value."),
-        click.option("--latent-dim", type=click.IntRange(min=1), default=6,
-                     help="Number of latent pose dimensions."),
+        click.option("--added-noise-level", type=click.FloatRange(min=0),
+                     help="Set all uniform noise half-widths in scaled coordinate units. "
+                          "Stage-specific flags take precedence. Use 0 to disable all noise."),
+        click.option("--pca-noise-level", type=click.FloatRange(min=0),
+                     help=f"Noise for PCA and centroid estimation (default {ADDED_NOISE_LEVEL:g})."),
+        click.option("--latent-dim", type=click.IntRange(min=1),
+                     help="Override the smallest number of pose PCs explaining at least 90% variance."),
         click.option("--nan-warning-threshold", type=click.FloatRange(min=0, max=1),
                      default=NAN_WARNING_THRESHOLD,
                      help="Warn when a landmark is missing in more than this fraction of a training clip."),
-        click.option("--single-precision/--double-precision", default=False,
+        click.option("--single-precision/--double-precision", default=True,
                      help="Use JAX float32 or float64 for modeling and labeling."),
     )
     for option in reversed(options):
@@ -335,6 +335,11 @@ def diversity_cli(run, verbose, **options):
 
 
 def _sampler_options(command):
+    command = click.option("--ar-noise-level", type=click.FloatRange(min=0),
+                           help=f"Noise for AR initialization alone (default {AR_NOISE_LEVEL:g}).")(command)
+    command = click.option("--slds-noise-level", type=click.FloatRange(min=0),
+                           help=f"Injected coordinate noise for SLDS and labeling (default {ADDED_NOISE_LEVEL:g}). "
+                                "Checkpoint labeling reuses the saved value.")(command)
     command = click.option("--seed", type=click.IntRange(min=0, max=2**32 - 1), default=0,
                            help="Initial model seed; multiple fits use consecutive seeds.")(command)
     command = click.option("--ar-only", is_flag=True,
@@ -357,14 +362,14 @@ def _sampler_options(command):
               help="Training clip length in seconds per recording half. Use 0 for all usable frames.")
 @click.option("--num-models", type=click.IntRange(min=1), default=DEFAULT_NUM_MODELS,
               help="For new runs, fit independent seeds and select one model by EML. Use 1 for a single fit.")
-@click.option("--save-every", type=click.IntRange(min=0), default=100,
+@click.option("--save-every", type=click.IntRange(min=0), default=50,
               help="Save training checkpoints every N iterations for convergence plots. "
                    "Use 0 to keep only each stage's final checkpoint.")
 @click.option("--output", type=click.Path(dir_okay=False, path_type=Path),
               help="Output Parquet path. Defaults to syllables.parquet in the model run directory.")
 @click.option("--syllable-key", default=SYLLABLE_KEY, help="Syllable column name in the output.")
-@click.option("--kappa", type=click.FloatRange(min=0, min_open=True),
-              help="Stickiness for the final model. Defaults to the number of sampled training frames.")
+@click.option("--kappa", type=click.FloatRange(min=0, min_open=True), default=DEFAULT_KAPPA,
+              help="Final stickiness for ~2.4M frames at 100 Hz. Rescan for a different dataset.")
 @click.option("--ar-iters", type=click.IntRange(min=1), default=50,
               help="AR fitting iterations.")
 @click.option("--fit-iters", type=click.IntRange(min=1), default=500,
@@ -432,7 +437,6 @@ def cli(sources, verbose, single_precision, **options):
 @click.option("--output", type=click.Path(file_okay=False, path_type=Path),
               help="Alias for --runs-dir.")
 @click.option("--kappa", "kappas", multiple=True, default=SCAN_KAPPAS,
-              show_default="100 to 1,000,000 in half-decade steps",
               type=click.FloatRange(min=0, min_open=True),
               help="Final-model kappa candidate. Repeat to supply a replacement grid.")
 @click.option("--continue-on-nan", is_flag=True,
@@ -457,7 +461,7 @@ def scan_cli(sources, verbose, single_precision, **options):
 
 @click.command(context_settings={"show_default": True})
 @_recording_options
-@_source_fps
+@_inferred_fps
 @click.option("--train-seconds", type=click.FloatRange(min=0), default=0,
               help="Clip length per recording half for PCA. The default of 0 uses all usable frames at the chosen stride.")
 def pca_cli(sources, verbose, single_precision, **options):

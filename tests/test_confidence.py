@@ -294,7 +294,7 @@ class ConfidenceTests(unittest.TestCase):
                 self.assertEqual(run.call_args.kwargs["added_noise_level"], .2)
                 result = CliRunner().invoke(command, [str(self.source)])
                 self.assertEqual(result.exit_code, 0, result.output)
-                self.assertEqual(run.call_args.kwargs["added_noise_level"], .001)
+                self.assertIsNone(run.call_args.kwargs["added_noise_level"])  # Defaults vary by stage.
                 self.assertEqual(run.call_args.kwargs["stride"], 1)
                 self.assertEqual(run.call_args.kwargs["interpolate_gap_frames"], 5)
                 self.assertEqual(run.call_args.kwargs["skip_start_seconds"], 1)

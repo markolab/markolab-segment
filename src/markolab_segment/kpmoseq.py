@@ -49,6 +49,9 @@ RECONSTRUCTION_CONFIDENCE_FACTOR = 0.8
 ERROR_SLOPE = -0.5
 ERROR_INTERCEPT = 0.25
 ADDED_NOISE_LEVEL = 0.001
+AR_NOISE_LEVEL = 0.10
+PCA_VARIANCE = 0.90
+DEFAULT_KAPPA = 500_000.0
 ANTERIOR = ("left_shoulder", "right_shoulder")
 POSTERIOR = ("left_hip", "right_hip")
 TORSO_PARTS = (
@@ -80,16 +83,16 @@ DEFAULT_STRIDE = 1
 DEFAULT_NUM_MODELS = 5
 DEFAULT_INTERPOLATE_GAP_FRAMES = 5
 DEFAULT_SKIP_START_SECONDS = 1
-MIN_SEGMENT_FRAMES = 25
+MIN_SEGMENT_FRAMES = 10
 NAN_WARNING_THRESHOLD = 0.10
 GAP_FACTOR = 2.5
 AR_KAPPA_FACTOR = 10.0
-APPLY_BATCH_SIZE = 4
-SCAN_KAPPAS = tuple(np.geomspace(1e2, 1e6, num=9))
-SCAN_AR_ITERS = 8
-SCAN_FIT_ITERS = 30
+APPLY_BATCH_SIZE = 100
+SCAN_KAPPAS = (100_000., 316_228., DEFAULT_KAPPA, 1_000_000.)
+SCAN_AR_ITERS = 50
+SCAN_FIT_ITERS = 100
 SCAN_TRAIN_SECONDS = 0.0
-TARGET_DURATION = 0.4
+TARGET_DURATION = 0.45
 
 
 @contextmanager
@@ -769,8 +772,8 @@ def _save_pca_scree(pca, project):
     import matplotlib.pyplot as plt
     from matplotlib.ticker import MaxNLocator
 
-    variance = 100 * np.asarray(pca.explained_variance_ratio_)
-    cumulative = np.cumsum(variance)
+    variance = 100 * np.asarray(pca.explained_variance_ratio_, dtype=float)
+    cumulative = 100 * np.cumsum(pca.explained_variance_ratio_, dtype=float)
     components = np.arange(1, len(variance) + 1)
     fig, (scree, total) = plt.subplots(1, 2, figsize=(10, 4), sharex=True)
     try:
@@ -783,7 +786,7 @@ def _save_pca_scree(pca, project):
         cutoffs = []
         for target in (80, 90, 95):
             total.axhline(target, color="0.75", linestyle=":", linewidth=0.8)
-            index = np.searchsorted(cumulative, target - 1e-10)
+            index = np.searchsorted(cumulative, target)
             if index < len(components):
                 total.scatter(components[index], cumulative[index], zorder=3)
                 cutoffs.append(f"{target}%: {components[index]} PCs")
@@ -808,6 +811,68 @@ def _warn_missing_keypoints(training, parts, threshold):
         if flagged:
             logger.warning("Training clip %s has missing keypoints above %.1f%%: %s",
                            key, 100 * threshold, ", ".join(flagged))
+
+
+def _noise_schedule(added=None, pca=None, ar=None, slds=None):
+    """An explicit legacy level sets all stages unless individually overridden."""
+    base = ADDED_NOISE_LEVEL if added is None else added
+    ar_default = AR_NOISE_LEVEL if added is None else added
+    levels = {
+        "pca_noise_level": base if pca is None else pca,
+        "ar_noise_level": ar_default if ar is None else ar,
+        "slds_noise_level": base if slds is None else slds,
+    }
+    if any(not np.isfinite(v) or v < 0 for v in (base, *levels.values())):
+        raise ValueError("Added noise levels must be finite and nonnegative.")
+    return {key: float(value) for key, value in levels.items()}
+
+
+def _pca_dimension(pca):
+    cumulative = np.cumsum(pca.explained_variance_ratio_, dtype=float)
+    if not np.isfinite(cumulative).all() or not len(cumulative) or cumulative[-1] < PCA_VARIANCE:
+        raise ValueError("PCA could not explain 90% of pose variance. Check the training data.")
+    dim = int(np.searchsorted(cumulative, PCA_VARIANCE)) + 1
+    logger.info("Selected %d pose PCs (%.2f%% cumulative variance)", dim, 100 * cumulative[dim - 1])
+    return dim
+
+
+def _format_training(kpms, training, confidences, config):
+    # KPMS may replace entries during interpolation. Always start from the same raw tracks.
+    scores = {key: confidences[key] for key in training} if confidences else None
+    return kpms.format_data(dict(training), confidences=scores, **config)
+
+
+def _prepare_fit(kpms, project, training, *args, confidences, noise, **options):
+    """Share one PCA, one SLDS dataset and one initial pose array across seeds/kappas."""
+    pca_level, initial, full = noise["pca_noise_level"], noise["ar_noise_level"], noise["slds_noise_level"]
+    logger.info("Uniform noise half-widths in scaled units: PCA %g, AR init %g, SLDS/apply %g",
+                pca_level, initial, full)
+    config, data, metadata, pca = _prepare_model(
+        kpms, project, training, *args, confidences=confidences, added_noise_level=pca_level, **options,
+    )
+    if full != pca_level:
+        kpms.update_config(project, added_noise_level=full)
+        config = kpms.load_config(project)
+    if config["added_noise_level"] != full:
+        raise ValueError("Saved observation noise does not match the requested SLDS noise.")
+
+    def formatted(level):
+        other, windows = _format_training(kpms, training, confidences, dict(config, added_noise_level=level))
+        if (any(not np.array_equal(a, b) for a, b in zip(metadata, windows, strict=True))
+                or any(not np.array_equal(data[k], other[k]) for k in ("mask", "conf"))
+                or data["Y"].shape != other["Y"].shape or data["Y"].dtype != other["Y"].dtype):
+            raise ValueError("Noise stages must share windows, masks, confidences and coordinate layout.")
+        return other
+
+    # Keep only the alternative Y on the host between fits. Never jitter already jittered data.
+    ar_y = None
+    if initial != full:
+        init_data = data if initial == pca_level else formatted(initial)
+        ar_y = np.asarray(init_data["Y"])
+        del init_data
+    observations = data if full == pca_level else formatted(full)
+    (project / "noise_schedule.json").write_text(json.dumps(noise, indent=2, allow_nan=False) + "\n")
+    return config, observations, metadata, pca, ar_y
 
 
 def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, latent_dim,
@@ -840,7 +905,7 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
     kpms.setup_project(
         project, overwrite=True, bodyparts=parts, use_bodyparts=parts, fps=fps,
         anterior_bodyparts=list(anterior), posterior_bodyparts=list(posterior),
-        skeleton=skeleton, latent_dim=latent_dim,
+        skeleton=skeleton, latent_dim=6 if latent_dim is None else latent_dim, nlags=3,
         confidence_template=confidence_template, confidence_threshold=confidence_threshold,
         conf_threshold=confidence_threshold,
         error_estimator={"slope": error_slope, "intercept": error_intercept},
@@ -851,8 +916,7 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
                 error_slope, error_intercept)
     logger.info("Coordinate noise half-width: %.6g coordinate units", config["added_noise_level"])
     _warn_missing_keypoints(training, parts, nan_warning_threshold)
-    scores = {key: confidences[key] for key in training} if confidences else None
-    data, metadata = kpms.format_data(training, confidences=scores, **config)
+    data, metadata = _format_training(kpms, training, confidences, config)
     filter_size = max(1, round(fps))
     sigmasq_loc = float(kpms.estimate_sigmasq_loc(
         data["Y"], data["mask"], filter_size=filter_size,
@@ -860,12 +924,18 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
     if not np.isfinite(sigmasq_loc) or sigmasq_loc <= 0:
         raise ValueError("Centroid movement variance could not be estimated as a finite positive value. "
                          "Check the training coordinates and recording coverage.")
-    kpms.update_config(project, sigmasq_loc=sigmasq_loc)
+    # KPMS windows can overlap. Use every unpadded entry in the actual PCA matrix.
+    pca_frames = int(np.count_nonzero(data["mask"]))
+    kpms.update_config(project, sigmasq_loc=sigmasq_loc, PCA_fitting_num_frames=pca_frames)
     config = kpms.load_config(project)
     logger.info("Estimated sigmasq_loc %.6g using a %d-frame centroid filter at %.3g Hz",
                 sigmasq_loc, filter_size, fps)
-    logger.info("Fitting pose PCA")
+    logger.info("Fitting pose PCA with %d unpadded entries", pca_frames)
     pca = kpms.fit_pca(**data, **config)
+    if latent_dim is None:
+        latent_dim = _pca_dimension(pca)
+        kpms.update_config(project, latent_dim=latent_dim)
+        config = kpms.load_config(project)
     if latent_dim > pca.components_.shape[0]:
         raise ValueError(f"Requested {latent_dim} latent dimensions, but PCA has only "
                          f"{pca.components_.shape[0]} components.")
@@ -879,16 +949,17 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
 
 
 def check_pca(
-    source, *, fps=100, stride=DEFAULT_STRIDE, anterior=ANTERIOR, posterior=POSTERIOR,
-    latent_dim=6, runs_dir=None, train_seconds=0, skeleton_edges=(),
+    source, *, fps=None, stride=DEFAULT_STRIDE, anterior=ANTERIOR, posterior=POSTERIOR,
+    latent_dim=None, runs_dir=None, train_seconds=0, skeleton_edges=(),
     nan_warning_threshold=NAN_WARNING_THRESHOLD,
     error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT,
-    added_noise_level=ADDED_NOISE_LEVEL,
+    added_noise_level=None, pca_noise_level=None,
     **recording_options,
 ):
     """Save PCA diagnostics for the selected recordings across one or more Parquet files."""
     sources = _parquet_paths(source)
-    frame_keys, segments, training, parts, normalization, confidences, *_ = _prepare_recordings(
+    noise = _noise_schedule(added_noise_level, pca_noise_level)
+    frame_keys, segments, training, parts, normalization, confidences, _, fps = _prepare_recordings(
         sources, fps=fps, stride=stride, train_seconds=train_seconds, **recording_options,
     )
     del frame_keys, segments
@@ -903,7 +974,7 @@ def check_pca(
                    confidence_template=recording_options.get("confidence_template", CONFIDENCE_TEMPLATE),
                    confidence_threshold=recording_options.get("confidence_threshold", CONFIDENCE_THRESHOLD),
                    error_slope=error_slope, error_intercept=error_intercept,
-                   added_noise_level=added_noise_level)
+                   added_noise_level=noise["pca_noise_level"])
     return project
 
 
@@ -1168,7 +1239,7 @@ def _scan_counts(project, kappa, stage, stage_kappa, iteration, model, data):
 def _fit_model(
     kpms, project, config, data, metadata, pca, *, kappa, ar_kappa_factor,
     ar_iters, fit_iters, parallel, verbose, ar_only=False, model_name=None, save_every=-1,
-    seed=0, double_precision_ar=False, scan_stats=None,
+    seed=0, double_precision_ar=False, scan_stats=None, ar_y=None, ar_noise_level=None,
 ):
     ar_kappa = kappa if ar_only else kappa * ar_kappa_factor
     if not all(np.isfinite(value) and value > 0 for value in (kappa, ar_kappa)):
@@ -1182,7 +1253,16 @@ def _fit_model(
     with jax_precision(single_precision=False if double_precision_ar else None):
         # load_config builds the heading index arrays in the current JAX precision.
         ar_config = kpms.load_config(project) if double_precision_ar else config
-        model = kpms.init_model(data, metadata=metadata, pca=pca, seed=seed, **ar_config)
+        # Only init_model sees the AR perturbation. The AR likelihood uses the
+        # initialized latent states and mask. Store the SLDS observations in both checkpoints.
+        initial, init_config = data, ar_config
+        if ar_y is not None:
+            import jax
+
+            initial = dict(data, Y=jax.device_put(ar_y))
+            init_config = dict(ar_config, added_noise_level=ar_noise_level)
+        model = kpms.init_model(initial, metadata=metadata, pca=pca, seed=seed, **init_config)
+        del initial
         model = kpms.update_hypparams(model, kappa=ar_kappa)
         logger.info("Starting AR fit through iteration %d (kappa %.6g)", ar_iters, ar_kappa)
         with _report_sampler_nans("AR fit", ar_kappa):
@@ -1833,13 +1913,14 @@ def _align_movie_bout(pose, model_center, torso, onset, heading, *, anterior=(),
 def fit_syllables(
     source, *, output=None, syllable_key=SYLLABLE_KEY, session_key=SESSION_KEY,
     timestamp_key=TIMESTAMP_KEY, fps=None, stride=DEFAULT_STRIDE, anterior=ANTERIOR, posterior=POSTERIOR,
-    latent_dim=6, kappa=None, ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=50,
+    latent_dim=None, kappa=DEFAULT_KAPPA, ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=50,
     fit_iters=500, apply_iters=100, serial=False, verbose=False, runs_dir=None, skeleton_edges=(),
     apply_batch_size=APPLY_BATCH_SIZE, apply_checkpoint=None, apply_serial=None,
     syllable_movies=False, syllable_movie_grid=SYLLABLE_MOVIE_GRID, movie_include_tail=False,
     nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False, double_precision_ar=False,
     error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT,
-    added_noise_level=ADDED_NOISE_LEVEL, num_models=None, seed=0, save_every=100,
+    added_noise_level=None, pca_noise_level=None, ar_noise_level=None, slds_noise_level=None,
+    num_models=None, seed=0, save_every=50,
     posterior_average=True, posterior_only=False, posterior_output=None, resume_posterior_from=None,
     posterior_burn_in=200, posterior_samples=100, posterior_steps_per_sample=10,
     consensus_movies=None, consensus_movie_dir=None,
@@ -1997,22 +2078,26 @@ def fit_syllables(
                             timestamp_key=timestamp_key, **recording_options)
         if output is None:
             output = project / "syllables.parquet"
-        config, data, metadata, pca = _prepare_model(
+        noise = _noise_schedule(added_noise_level, pca_noise_level, ar_noise_level, slds_noise_level)
+        config, data, metadata, pca, ar_y = _prepare_fit(
             kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges,
             nan_warning_threshold=nan_warning_threshold,
             confidences=confidences,
             confidence_template=recording_options.get("confidence_template", CONFIDENCE_TEMPLATE),
             confidence_threshold=recording_options.get("confidence_threshold", CONFIDENCE_THRESHOLD),
             error_slope=error_slope, error_intercept=error_intercept,
-            added_noise_level=added_noise_level,
+            noise=noise,
         )
+        latent_dim = config["ar_hypparams"]["latent_dim"]
         del training
         model, model_name, selected_seed = _fit_models(
             kpms, project, config, data, metadata, pca, kappa=kappa, training_frames=training_frames,
             ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
             parallel=parallel, verbose=verbose, ar_only=ar_only, num_models=num_models, seed=seed,
             save_every=save_every, double_precision_ar=double_precision_ar,
+            ar_y=ar_y, ar_noise_level=noise["ar_noise_level"],
         )
+        del ar_y
         full_iters = 0 if ar_only else fit_iters
         iteration = ar_iters + full_iters
         since = recording_options.get("since")
@@ -2027,6 +2112,7 @@ def fit_syllables(
             "confidence_threshold": config["confidence_threshold"],
             "error_estimator": config["error_estimator"],
             "added_noise_level": float(config["added_noise_level"]),
+            **noise,
             "coordinate_scale": coordinate_scale,
             "model_name": model_name, "num_models": num_models,
             "seed": seed, "selected_seed": selected_seed,
@@ -2153,12 +2239,13 @@ def fit_syllables(
 
 def scan_kappa(
     source, *, output=None, kappas=SCAN_KAPPAS, target_duration=TARGET_DURATION,
-    fps=None, stride=DEFAULT_STRIDE, anterior=ANTERIOR, posterior=POSTERIOR, latent_dim=6,
+    fps=None, stride=DEFAULT_STRIDE, anterior=ANTERIOR, posterior=POSTERIOR, latent_dim=None,
     ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=SCAN_AR_ITERS, fit_iters=SCAN_FIT_ITERS,
     serial=False, verbose=False, runs_dir=None, train_seconds=SCAN_TRAIN_SECONDS, skeleton_edges=(),
     nan_warning_threshold=NAN_WARNING_THRESHOLD, ar_only=False, double_precision_ar=False,
     error_slope=ERROR_SLOPE, error_intercept=ERROR_INTERCEPT,
-    added_noise_level=ADDED_NOISE_LEVEL, seed=0, continue_on_nan=False, **recording_options,
+    added_noise_level=None, pca_noise_level=None, ar_noise_level=None, slds_noise_level=None,
+    seed=0, continue_on_nan=False, **recording_options,
 ):
     """Compare syllable durations and diversity and return the timestamped run directory."""
     sources = _parquet_paths(source)
@@ -2184,15 +2271,17 @@ def scan_kappa(
     project = _create_run_directory(sources[0].parent, runs_dir, suffix="_kappa_scan")
     _save_preprocessing(project, normalization, fps=fps, stride=stride, sources=sources,
                         train_seconds=train_seconds, **recording_options)
-    config, data, metadata, pca = _prepare_model(
+    noise = _noise_schedule(added_noise_level, pca_noise_level, ar_noise_level, slds_noise_level)
+    config, data, metadata, pca, ar_y = _prepare_fit(
         kpms, project, training, parts, anterior, posterior, model_fps, latent_dim, skeleton_edges,
         nan_warning_threshold=nan_warning_threshold,
         confidences=confidences,
         confidence_template=recording_options.get("confidence_template", CONFIDENCE_TEMPLATE),
         confidence_threshold=recording_options.get("confidence_threshold", CONFIDENCE_THRESHOLD),
         error_slope=error_slope, error_intercept=error_intercept,
-        added_noise_level=added_noise_level,
+        noise=noise,
     )
+    latent_dim = config["ar_hypparams"]["latent_dim"]
     del training
     completed = []
     for index, kappa in enumerate(kappas, 1):
@@ -2206,7 +2295,7 @@ def scan_kappa(
                 ar_kappa_factor=ar_kappa_factor, ar_iters=ar_iters, fit_iters=fit_iters,
                 parallel=parallel, verbose=verbose, ar_only=ar_only,
                 model_name=name, save_every=5, seed=seed, double_precision_ar=double_precision_ar,
-                scan_stats=stats,
+                scan_stats=stats, ar_y=ar_y, ar_noise_level=noise["ar_noise_level"],
             )
             completed.append(stats)
         except SamplerNaNError as exc:
@@ -2246,6 +2335,8 @@ def scan_kappa(
         "error_slope": config["error_estimator"]["slope"],
         "error_intercept": config["error_estimator"]["intercept"],
         "added_noise_level": float(config["added_noise_level"]),
+        **noise,
+        "latent_dim": latent_dim,
         "coordinate_scale": recording_options.get("coordinate_scale", 1.0),
         "seed": seed,
         "median_duration_frames": median_frames,

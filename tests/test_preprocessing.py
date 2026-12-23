@@ -33,6 +33,7 @@ class PreprocessingTests(unittest.TestCase):
         self.kpms = Mock()
         self.kpms.load_config.return_value = {
             "bodyparts": list(km.BODY_PARTS), "added_noise_level": .1,
+            "ar_hypparams": {"latent_dim": 8},
             "confidence_template": km.CONFIDENCE_TEMPLATE, "confidence_threshold": .5,
         }
 
@@ -71,7 +72,7 @@ class PreprocessingTests(unittest.TestCase):
                         self.assertEqual(recipe["sources"], [str(Path(path).resolve()) for path in inputs])
                         self.assertEqual(recipe["coordinate_scale"], 1000 if root else 1)
                         self.assertEqual(recipe["interpolate_gap_frames"], 5)
-                        self.assertEqual(recipe["min_segment_frames"], 25)
+                        self.assertEqual(recipe["min_segment_frames"], 10)
                         self.assertEqual(recipe["skip_start_seconds"], 1)
         self.assertTrue(labels.parent.is_dir())
 
@@ -100,7 +101,7 @@ class PreprocessingTests(unittest.TestCase):
 
         self.addCleanup(jax_config.update, "jax_enable_x64", jax_config.jax_enable_x64)
         for command, name in ((cli, "fit_syllables"), (scan_cli, "scan_kappa"), (pca_cli, "check_pca")):
-            cases = [([], True), (["--single-precision"], False), (["--double-precision"], True)]
+            cases = [([], False), (["--single-precision"], False), (["--double-precision"], True)]
             if command is not pca_cli:
                 cases.append((["--double-precision-ar"], False))
                 cases.append((["--double-precision-ar", "--double-precision"], True))
@@ -262,7 +263,7 @@ class PreprocessingTests(unittest.TestCase):
         self.kpms.plot_kappa_scan.return_value = figure, [5, 10]
         with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
             km, "_prepare_recordings", return_value=prepared,
-        ), patch.object(km, "_prepare_model", return_value=(config, data, {}, None)) as prepare, patch.object(
+        ), patch.object(km, "_prepare_fit", return_value=(config, data, {}, None, None)) as prepare, patch.object(
             km, "_fit_model", side_effect=[{}, RuntimeError("interrupted"), {}, {}],
         ):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
@@ -300,7 +301,7 @@ class PreprocessingTests(unittest.TestCase):
         self.kpms.plot_kappa_scan.side_effect = [(Figure(), [10]), (Figure(), [5, 10])]
         with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
             km, "_prepare_recordings", return_value=prepared,
-        ), patch.object(km, "_prepare_model", return_value=(config, data, {}, None)), self.assertLogs(
+        ), patch.object(km, "_prepare_fit", return_value=(config, data, {}, None, None)), self.assertLogs(
             km.logger, "INFO",
         ) as log:
             run = km.scan_kappa(self.source, kappas=[100, 200], ar_iters=2, fit_iters=3, continue_on_nan=True)
@@ -332,7 +333,7 @@ class PreprocessingTests(unittest.TestCase):
         full = km.SamplerNaNError("SLDS failed", stage="Full-model fit")
         with patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
             km, "_prepare_recordings", return_value=prepared,
-        ), patch.object(km, "_prepare_model", return_value=(config, {"Y": np.zeros(1)}, {}, None)), patch.object(
+        ), patch.object(km, "_prepare_fit", return_value=(config, {"Y": np.zeros(1)}, {}, None, None)), patch.object(
             km, "_fit_model", side_effect=[ar, ar, {}, full, full, ar, RuntimeError("GPU error")],
         ):
             with self.assertRaises(km.SamplerNaNError):
@@ -371,7 +372,7 @@ class PreprocessingTests(unittest.TestCase):
             figure.subplots(1, 2)
             self.kpms.plot_kappa_scan.return_value = figure, [5, 10]
             with self.subTest(flags=flags), patch.dict("sys.modules", {"keypoint_moseq": self.kpms}), patch.object(
-                km, "_prepare_model", return_value=(config, {"Y": np.zeros(1, dtype=np.float32)}, {}, None),
+                km, "_prepare_fit", return_value=(config, {"Y": np.zeros(1, dtype=np.float32)}, {}, None, None),
             ) as model, patch.object(km, "_fit_model"):
                 result = CliRunner().invoke(scan_cli, [
                     "--kappa=100", "--kappa=1000", "--stride=2", "--skip-start-seconds=0",

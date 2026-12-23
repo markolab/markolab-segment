@@ -44,7 +44,8 @@ class StabilityTests(unittest.TestCase):
         before = self.source.read_bytes()
         with patch.dict("sys.modules", {"jax": None, "keypoint_moseq": None}):
             result = CliRunner().invoke(diagnostics_cli, [
-                "--skip-start-seconds", "0", "--coordinate-scale", "100", str(self.source),
+                "--skip-start-seconds", "0", "--coordinate-scale", "100", "--min-segment-frames", "25",
+                str(self.source),
             ], catch_exceptions=False)
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(self.source.read_bytes(), before)

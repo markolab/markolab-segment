@@ -1,13 +1,13 @@
-# Source this file from ~/.bash_profile. Each function prints an sbatch command.
-# make_kpmoseq_pca        [--train-seconds N] [--stride N] FILE [FILE ...]
-# make_kpmoseq_kappa_scan [--train-seconds N] [--stride N] FILE [FILE ...] LATENT_DIM
-# make_kpmoseq_train      [OPTIONS] FILE [FILE ...] LATENT_DIM KAPPA
-# Defaults are stride 2, double precision and added noise 0.001. Override with
-# --stride N, --single-precision or --double-precision, --added-noise-level N or --coordinate-scale N.
-# Kappa scans and training accept --double-precision-ar for float64 AR then float32 SLDS,
-# and --large-gpu to request only GPUs with at least 80 GB.
-# Training also accepts --error-slope, --error-intercept, --runs-dir, --num-models,
-# --fit-iters, --apply-batch-size N (default 16 segments) and --no-posterior-average.
+# Source this Bash file. Each function prints one sbatch command for all input files together.
+# make_kpmoseq_pca        [OPTIONS] FILE [FILE ...]
+# make_kpmoseq_kappa_scan [OPTIONS] FILE [FILE ...] [LATENT_DIM]
+# make_kpmoseq_train      [OPTIONS] FILE [FILE ...] [LATENT_DIM KAPPA]
+# Without the legacy numeric suffix, use the CLI's 90% PCA rule and training kappa.
+# Use -- before the inputs to force all remaining tokens to be file names.
+# Default GPU jobs use stride 1, float32, and uniform half-widths 0.001/0.10/0.001
+# for PCA/AR initialization/SLDS. --added-noise-level N overrides all three.
+# Use --ar-noise-level N for initialization alone, or --double-precision-ar for mixed precision.
+# Request one GPU with at least 32 GB and four CPUs. Use --large-gpu for 80 GB or more.
 
 make_kpmoseq_pca()        { _kpms_slurm_job pca "$@"; }
 make_kpmoseq_kappa_scan() { _kpms_slurm_job kappa_scan "$@"; }
@@ -16,31 +16,41 @@ make_kpmoseq_train()      { _kpms_slurm_job train "$@"; }
 _kpms_slurm_job() {
     local task=$1
     shift
-    local stride=2 train_seconds=0 apply_batch_size=16 flag value cmd
-    local precision=--double-precision
+    local flag value cmd stride=1 train_seconds=0 precision=--single-precision
+    local apply_batch_size=100 apply_mode=--apply-parallel movies=1 legacy=1 latent= kappa=
     local large_gpus='H200|H100|A100-80GB'
-    # Exclude V100-32GB because CUDA 13 dropped support for Volta.
-    local gpu_constraint="$large_gpus|A100-40GB|L40S"
+    # depth-keys uses CUDA 12. Remove V100-32GB if upgrading to CUDA 13.
+    local gpu_constraint="$large_gpus|A100-40GB|L40S|V100-32GB"
     local -a positional=() model slurm fit_options=()
 
     while (( $# )); do
         flag=${1%%=*}
         case "$flag" in
-            --large-gpu)
-                [[ $task != pca && $1 == "$flag" ]] || { echo "Invalid option: $1" >&2; return 2; }
-                gpu_constraint=$large_gpus; shift; continue ;;
-            --train-seconds|--stride|--coordinate-scale|--added-noise-level) ;;
-            --single-precision|--double-precision|--double-precision-ar)
-                [[ $task != pca || $flag != --double-precision-ar ]] || { echo "Invalid option: $1" >&2; return 2; }
+            --large-gpu|--single-precision|--double-precision|--double-precision-ar|--ar-only|--serial|\
+            --continue-on-nan|--posterior-average|--no-posterior-average|--no-syllable-movies|--no-consensus-movies)
                 [[ $1 == "$flag" ]] || { echo "Invalid option: $1" >&2; return 2; }
-                precision=
-                fit_options+=("$flag"); shift; continue ;;
-            --error-slope|--error-intercept|--runs-dir|--num-models|--fit-iters|--apply-batch-size)
+                case "$task:$flag" in
+                    *:--large-gpu) gpu_constraint=$large_gpus ;;
+                    *:--single-precision|*:--double-precision) precision=$flag ;;
+                    train:--no-syllable-movies) movies=0 ;;
+                    train:--serial) apply_mode=--apply-serial; fit_options+=("$flag") ;;
+                    train:--posterior-average|train:--no-posterior-average|train:--no-consensus-movies|\
+                    kappa_scan:--continue-on-nan|train:--double-precision-ar|kappa_scan:--double-precision-ar|\
+                    train:--ar-only|kappa_scan:--ar-only|kappa_scan:--serial)
+                        fit_options+=("$flag") ;;
+                    *) echo "Invalid option for $task: $1" >&2; return 2 ;;
+                esac
+                shift; continue ;;
+            --train-seconds|--stride|--fps|--coordinate-scale|--added-noise-level|--pca-noise-level|\
+            --confidence-threshold|--error-slope|--error-intercept|--runs-dir|--min-segment-frames|--latent-dim) ;;
+            --ar-noise-level|--slds-noise-level|--seed|--ar-iters|--fit-iters|--kappa|--ar-kappa-factor)
+                [[ $task != pca ]] || { echo "Invalid option for PCA: $flag" >&2; return 2; } ;;
+            --target-duration|--max-frames)
+                [[ $task == kappa_scan ]] || { echo "$flag requires the scan wrapper" >&2; return 2; } ;;
+            --num-models|--save-every|--apply-iters|--apply-batch-size|--posterior-burn-in|\
+            --posterior-samples|--posterior-steps-per-sample)
                 [[ $task == train ]] || { echo "$flag requires the train wrapper" >&2; return 2; } ;;
-            --no-posterior-average)
-                [[ $task == train && $1 == "$flag" ]] || { echo "Invalid option: $1" >&2; return 2; }
-                fit_options+=("$flag"); shift; continue ;;
-            --) shift; positional+=("$@"); break ;;
+            --) shift; positional+=("$@"); legacy=0; break ;;
             -*) echo "Unknown option: $1" >&2; return 2 ;;
             *) positional+=("$1"); shift; continue ;;
         esac
@@ -58,33 +68,46 @@ _kpms_slurm_job() {
                 [[ $value =~ ^[1-9][0-9]*$ ]] || { echo "$flag requires a positive integer" >&2; return 2; }
                 apply_batch_size=$value ;;
             --train-seconds) train_seconds=$value ;;
+            --latent-dim) latent=$value ;;
+            --kappa)
+                if [[ $task == train ]]; then kappa=$value; else fit_options+=("$flag=$value"); fi ;;
             *) fit_options+=("$flag=$value") ;;
         esac
     done
     set -- "${positional[@]}"
 
+    # Preserve FILE ... LATENT_DIM [KAPPA] and allow FILE ... with no numeric arguments.
+    if (( legacy && $# >= 2 )) && [[ $task == kappa_scan && ${!#} =~ ^[0-9]+$ ]]; then
+        [[ -z $latent ]] || { echo "Specify latent dimension once" >&2; return 2; }
+        latent=${!#}
+        set -- "${@:1:$#-1}"
+    elif (( legacy && $# >= 3 )) && [[ $task == train && ${@: -2:1} =~ ^[0-9]+$ ]]; then
+        [[ -z $latent && -z $kappa ]] || { echo "Specify latent dimension and kappa once" >&2; return 2; }
+        latent=${@: -2:1}
+        kappa=${!#}
+        set -- "${@:1:$#-2}"
+    fi
+    (( $# >= 1 )) || { echo 'Expected FILE [FILE ...]' >&2; return 2; }
+    [[ -z $latent ]] || fit_options+=("--latent-dim=$latent")
+    [[ -z $kappa ]] || fit_options+=("--kappa=$kappa")
+
+    slurm=(--constraint "$gpu_constraint" --ngpus 1 --ncpus 4)
+    model=(exec env -u LD_LIBRARY_PATH JAX_PLATFORMS=cuda)
     case "$task" in
         pca)
-            (( $# >= 1 )) || { echo 'Expected FILE [FILE ...]' >&2; return 2; }
-            slurm=(--ncpus 8 --wall-time 1:00:00 --memory 80GB)
-            model=(markolab-segment-pca) ;;
+            slurm+=(--wall-time 1:00:00 --memory 80GB)
+            model+=(markolab-segment-pca) ;;
         kappa_scan)
-            (( $# >= 2 )) || { echo 'Expected FILE [FILE ...] LATENT_DIM' >&2; return 2; }
-            slurm=(--constraint "$gpu_constraint" --ngpus 1 --ncpus 4 --wall-time 5:00:00 --memory 45GB)
-            model=(exec env -u LD_LIBRARY_PATH JAX_PLATFORMS=cuda markolab-segment-kappa-scan
-                   --latent-dim="${@: -1}")
-            set -- "${@:1:$(($# - 1))}" ;;
+            slurm+=(--wall-time 5:00:00 --memory 45GB)
+            model+=(markolab-segment-kappa-scan) ;;
         train)
-            (( $# >= 3 )) || { echo 'Expected FILE [FILE ...] LATENT_DIM KAPPA' >&2; return 2; }
-            slurm=(--constraint "$gpu_constraint" --ngpus 1 --ncpus 4 --wall-time 36:00:00 --memory 45GB)
-            model=(markolab-segment-train-kpms --syllable-movies --syllable-movie-grid 4 4
-                   --apply-parallel --apply-batch-size "$apply_batch_size" --latent-dim="${@: -2:1}" --kappa "${@: -1}")
-            set -- "${@:1:$(($# - 2))}" ;;
+            slurm+=(--wall-time 36:00:00 --memory 45GB)
+            model+=(markolab-segment-train-kpms "$apply_mode" --apply-batch-size "$apply_batch_size")
+            if (( movies )); then model+=(--syllable-movies --syllable-movie-grid 4 4); fi ;;
     esac
 
-    [[ -z $precision ]] || fit_options+=("$precision")
-    model+=(--skip-start-seconds=1 --interpolate-gap-frames=5
-            --train-seconds="$train_seconds" --stride="$stride" "${fit_options[@]}" -- "$@")
+    fit_options+=(--train-seconds="$train_seconds" --stride="$stride")
+    model+=(--skip-start-seconds=1 --interpolate-gap-frames=5 "$precision" "${fit_options[@]}" -- "$@")
     # Quote each job argument, then escape it for create-slurm's double-quoted --wrap.
     cmd=$(python3 -c 'import shlex, sys; print(shlex.join(sys.argv[1:]))' "${model[@]}") || return
     cmd=$(printf '%s' "$cmd" | sed 's/[\\$"`]/\\&/g') || return
