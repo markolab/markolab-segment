@@ -60,7 +60,9 @@ class PreprocessingTests(unittest.TestCase):
             for command, suffix in ((pca_cli, "_pca"), (cli, "_model_fit"), (scan_cli, "_kappa_scan")):
                 for root in (None, self.project / "custom"):
                     with self.subTest(command=command.name, runs_dir=root):
-                        options = ["--output", str(labels)] if command is cli else []
+                        options = [] if command is pca_cli else ["--latent-dim=6"]
+                        if command is cli:
+                            options.extend(["--output", str(labels)])
                         if root is not None:
                             options.extend(["--runs-dir", str(root), "--coordinate-scale", "1000"])
                         with self.assertRaises(StopAfterPreparation):
@@ -72,7 +74,7 @@ class PreprocessingTests(unittest.TestCase):
                         self.assertEqual(recipe["sources"], [str(Path(path).resolve()) for path in inputs])
                         self.assertEqual(recipe["coordinate_scale"], 1000 if root else 1)
                         self.assertEqual(recipe["interpolate_gap_frames"], 5)
-                        self.assertEqual(recipe["min_segment_frames"], 10)
+                        self.assertEqual(recipe["min_segment_frames"], 25)
                         self.assertEqual(recipe["skip_start_seconds"], 1)
         self.assertTrue(labels.parent.is_dir())
 
@@ -110,7 +112,7 @@ class PreprocessingTests(unittest.TestCase):
                     f"markolab_segment.cli.{name}", check_precision,
                 ):
                     jax_config.update("jax_enable_x64", not x64)
-                    result = CliRunner().invoke(command, [*flags, str(self.source)])
+                    result = CliRunner().invoke(command, ["--latent-dim=6", *flags, str(self.source)])
                     self.assertEqual(result.exit_code, 0, result.output)
                     self.assertEqual(result.stdout.strip(), str(x64))
                     self.assertEqual(jax_config.jax_enable_x64, not x64)
@@ -219,8 +221,8 @@ class PreprocessingTests(unittest.TestCase):
         ) as model:
             for flags, fps in (([], 50.), (["--fps=60"], 60.)):
                 with self.subTest(flags=flags), self.assertRaises(StopAfterPreparation):
-                    CliRunner().invoke(cli, ["--bodypart=nose", "--stride=2", *flags, str(self.source)],
-                                       catch_exceptions=False)
+                    CliRunner().invoke(cli, ["--latent-dim=2", "--bodypart=nose", "--stride=2",
+                                             *flags, str(self.source)], catch_exceptions=False)
                 self.assertAlmostEqual(model.call_args.args[6], fps / 2)
                 recipe = json.loads((model.call_args.args[1] / "preprocessing.json").read_text())
                 self.assertAlmostEqual(recipe["fps"], fps)
@@ -304,8 +306,9 @@ class PreprocessingTests(unittest.TestCase):
         ), patch.object(km, "_prepare_fit", return_value=(config, data, {}, None, None)), self.assertLogs(
             km.logger, "INFO",
         ) as log:
-            run = km.scan_kappa(self.source, kappas=[100, 200], ar_iters=2, fit_iters=3, continue_on_nan=True)
-            only = km.scan_kappa(self.source, kappas=[100, 200], ar_iters=2, ar_only=True)
+            run = km.scan_kappa(self.source, latent_dim=8, kappas=[100, 200], ar_iters=2, fit_iters=3,
+                                continue_on_nan=True)
+            only = km.scan_kappa(self.source, latent_dim=8, kappas=[100, 200], ar_iters=2, ar_only=True)
         rows = pd.read_csv(run / "syllable_counts.csv")
         self.assertEqual(rows.stage.tolist(), ["AR", "SLDS", "AR"])
         self.assertEqual(rows.kappa.tolist(), [100, 100, 200])
@@ -337,11 +340,11 @@ class PreprocessingTests(unittest.TestCase):
             km, "_fit_model", side_effect=[ar, ar, {}, full, full, ar, RuntimeError("GPU error")],
         ):
             with self.assertRaises(km.SamplerNaNError):
-                km.scan_kappa(self.source, kappas=[100, 200])
-            run = km.scan_kappa(self.source, kappas=[100, 200, 300], continue_on_nan=True)
-            failed = km.scan_kappa(self.source, kappas=[100, 200], continue_on_nan=True)
+                km.scan_kappa(self.source, latent_dim=8, kappas=[100, 200])
+            run = km.scan_kappa(self.source, latent_dim=8, kappas=[100, 200, 300], continue_on_nan=True)
+            failed = km.scan_kappa(self.source, latent_dim=8, kappas=[100, 200], continue_on_nan=True)
             with self.assertRaisesRegex(RuntimeError, "GPU error"):
-                km.scan_kappa(self.source, kappas=[100, 200], continue_on_nan=True)
+                km.scan_kappa(self.source, latent_dim=8, kappas=[100, 200], continue_on_nan=True)
         rows = pd.read_csv(run / "fit_status.csv", keep_default_na=False)
         self.assertEqual(rows.status.tolist(), ["sampler_nan", "passed", "sampler_nan"])
         self.assertEqual(rows.failed_stage.tolist(), ["AR fit", "", "Full-model fit"])
@@ -375,7 +378,7 @@ class PreprocessingTests(unittest.TestCase):
                 km, "_prepare_fit", return_value=(config, {"Y": np.zeros(1, dtype=np.float32)}, {}, None, None),
             ) as model, patch.object(km, "_fit_model"):
                 result = CliRunner().invoke(scan_cli, [
-                    "--kappa=100", "--kappa=1000", "--stride=2", "--skip-start-seconds=0",
+                    "--latent-dim=8", "--kappa=100", "--kappa=1000", "--stride=2", "--skip-start-seconds=0",
                     "--session-key=session", "--timestamp-key=seconds", *flags, str(self.source), str(other),
                 ], catch_exceptions=False)
                 self.assertEqual(result.exit_code, 0, result.output)
@@ -395,7 +398,8 @@ class PreprocessingTests(unittest.TestCase):
         frames.loc[frames.session == "b", "seconds"] *= 2
         frames.to_parquet(self.source)
         with self.assertRaisesRegex(ValueError, "inconsistent frame rates"):
-            km.scan_kappa(self.source, session_key="session", timestamp_key="seconds", skip_start_seconds=0)
+            km.scan_kappa(self.source, latent_dim=8, session_key="session", timestamp_key="seconds",
+                          skip_start_seconds=0)
 
     def test_checkpoint_restores_exact_recipe_and_vehicle_scales(self):
         normalization = {

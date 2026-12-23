@@ -50,7 +50,6 @@ ERROR_SLOPE = -0.5
 ERROR_INTERCEPT = 0.25
 ADDED_NOISE_LEVEL = 0.001
 AR_NOISE_LEVEL = 0.10
-PCA_VARIANCE = 0.90
 DEFAULT_KAPPA = 500_000.0
 ANTERIOR = ("left_shoulder", "right_shoulder")
 POSTERIOR = ("left_hip", "right_hip")
@@ -83,12 +82,12 @@ DEFAULT_STRIDE = 1
 DEFAULT_NUM_MODELS = 5
 DEFAULT_INTERPOLATE_GAP_FRAMES = 5
 DEFAULT_SKIP_START_SECONDS = 1
-MIN_SEGMENT_FRAMES = 10
+MIN_SEGMENT_FRAMES = 25
 NAN_WARNING_THRESHOLD = 0.10
 GAP_FACTOR = 2.5
 AR_KAPPA_FACTOR = 10.0
-APPLY_BATCH_SIZE = 100
-SCAN_KAPPAS = (100_000., 316_228., DEFAULT_KAPPA, 1_000_000.)
+APPLY_BATCH_SIZE = 16
+SCAN_KAPPAS = tuple(np.geomspace(1_000, 1_000_000, num=10))
 SCAN_AR_ITERS = 50
 SCAN_FIT_ITERS = 100
 SCAN_TRAIN_SECONDS = 0.0
@@ -827,13 +826,9 @@ def _noise_schedule(added=None, pca=None, ar=None, slds=None):
     return {key: float(value) for key, value in levels.items()}
 
 
-def _pca_dimension(pca):
-    cumulative = np.cumsum(pca.explained_variance_ratio_, dtype=float)
-    if not np.isfinite(cumulative).all() or not len(cumulative) or cumulative[-1] < PCA_VARIANCE:
-        raise ValueError("PCA could not explain 90% of pose variance. Check the training data.")
-    dim = int(np.searchsorted(cumulative, PCA_VARIANCE)) + 1
-    logger.info("Selected %d pose PCs (%.2f%% cumulative variance)", dim, 100 * cumulative[dim - 1])
-    return dim
+def _require_latent_dim(latent_dim):
+    if isinstance(latent_dim, bool) or not isinstance(latent_dim, (int, np.integer)) or latent_dim < 1:
+        raise ValueError("Choose a positive integer --latent-dim after inspecting the PCA scree plot.")
 
 
 def _format_training(kpms, training, confidences, config):
@@ -905,11 +900,12 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
     kpms.setup_project(
         project, overwrite=True, bodyparts=parts, use_bodyparts=parts, fps=fps,
         anterior_bodyparts=list(anterior), posterior_bodyparts=list(posterior),
-        skeleton=skeleton, latent_dim=6 if latent_dim is None else latent_dim, nlags=3,
+        skeleton=skeleton, nlags=3,
         confidence_template=confidence_template, confidence_threshold=confidence_threshold,
         conf_threshold=confidence_threshold,
         error_estimator={"slope": error_slope, "intercept": error_intercept},
         added_noise_level=added_noise_level,
+        **({"latent_dim": latent_dim} if latent_dim is not None else {}),
     )
     config = kpms.load_config(project)
     logger.info("Confidence-to-error regression: slope %.6g, intercept %.6g",
@@ -932,18 +928,14 @@ def _prepare_model(kpms, project, training, parts, anterior, posterior, fps, lat
                 sigmasq_loc, filter_size, fps)
     logger.info("Fitting pose PCA with %d unpadded entries", pca_frames)
     pca = kpms.fit_pca(**data, **config)
-    if latent_dim is None:
-        latent_dim = _pca_dimension(pca)
-        kpms.update_config(project, latent_dim=latent_dim)
-        config = kpms.load_config(project)
-    if latent_dim > pca.components_.shape[0]:
+    if latent_dim is not None and latent_dim > pca.components_.shape[0]:
         raise ValueError(f"Requested {latent_dim} latent dimensions, but PCA has only "
                          f"{pca.components_.shape[0]} components.")
     kpms.save_pca(pca, project)
     _save_pca_scree(pca, project)
     kpms.plot_pcs(
         pca, project_dir=project, use_bodyparts=parts, skeleton=config["skeleton"],
-        plot_n_pcs=min(max(10, latent_dim), pca.components_.shape[0]), ncols=3, interactive=False,
+        plot_n_pcs=min(max(10, latent_dim or 0), pca.components_.shape[0]), ncols=3, interactive=False,
     )
     return config, data, metadata, pca
 
@@ -975,6 +967,7 @@ def check_pca(
                    confidence_threshold=recording_options.get("confidence_threshold", CONFIDENCE_THRESHOLD),
                    error_slope=error_slope, error_intercept=error_intercept,
                    added_noise_level=noise["pca_noise_level"])
+    logger.info("Choose --latent-dim for scans and new fits using %s", project / "pca_scree.pdf")
     return project
 
 
@@ -1983,6 +1976,8 @@ def fit_syllables(
         raise ValueError("Provide a positive model count and seeds between 0 and 2**32 - 1.")
     if apply_checkpoint is not None and num_models != 1:
         raise ValueError("--num-models applies to new fits; checkpoint labeling reuses its selected model.")
+    if apply_checkpoint is None:
+        _require_latent_dim(latent_dim)
     import keypoint_moseq as kpms
 
     parallel = False if serial else None
@@ -2248,6 +2243,7 @@ def scan_kappa(
     seed=0, continue_on_nan=False, **recording_options,
 ):
     """Compare syllable durations and diversity and return the timestamped run directory."""
+    _require_latent_dim(latent_dim)
     sources = _parquet_paths(source)
     if output is not None and runs_dir is not None:
         raise ValueError("Specify either the runs directory or its output alias.")

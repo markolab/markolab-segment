@@ -1,9 +1,10 @@
 # Source this Bash file. Each function prints one sbatch command for all input files together.
 # make_kpmoseq_pca        [OPTIONS] FILE [FILE ...]
-# make_kpmoseq_kappa_scan [OPTIONS] FILE [FILE ...] [LATENT_DIM]
-# make_kpmoseq_train      [OPTIONS] FILE [FILE ...] [LATENT_DIM KAPPA]
-# Without the legacy numeric suffix, use the CLI's 90% PCA rule and training kappa.
+# make_kpmoseq_kappa_scan --latent-dim N [OPTIONS] FILE [FILE ...]
+# make_kpmoseq_train      --latent-dim N [OPTIONS] FILE [FILE ...]
+# Choose N from pca_scree.pdf. Legacy trailing LATENT_DIM (scan) or LATENT_DIM KAPPA (train) also work.
 # Use -- before the inputs to force all remaining tokens to be file names.
+# All three commands accept --min-segment-frames, --interpolate-gap-frames and --gap-factor.
 # Default GPU jobs use stride 1, float32, and uniform half-widths 0.001/0.10/0.001
 # for PCA/AR initialization/SLDS. --added-noise-level N overrides all three.
 # Use --ar-noise-level N for initialization alone, or --double-precision-ar for mixed precision.
@@ -18,7 +19,7 @@ _kpms_slurm_job() {
     local task=$1
     shift
     local flag value cmd stride=1 train_seconds=0 precision=--single-precision
-    local apply_batch_size=100 apply_mode=--apply-parallel movies=1 legacy=1 latent= kappa=
+    local apply_batch_size=16 apply_mode=--apply-parallel movies=1 legacy=1 latent= kappa=
     local large_gpus='H200|H100|A100-80GB'
     # depth-keys uses CUDA 12. Remove V100-32GB if upgrading to CUDA 13.
     local gpu_constraint="$large_gpus|A100-40GB|L40S|V100-32GB"
@@ -43,7 +44,8 @@ _kpms_slurm_job() {
                 esac
                 shift; continue ;;
             --train-seconds|--stride|--fps|--coordinate-scale|--added-noise-level|--pca-noise-level|\
-            --confidence-threshold|--error-slope|--error-intercept|--runs-dir|--min-segment-frames|--latent-dim) ;;
+            --confidence-threshold|--error-slope|--error-intercept|--runs-dir|--latent-dim|\
+            --min-segment-frames|--interpolate-gap-frames|--gap-factor) ;;
             --ar-noise-level|--slds-noise-level|--seed|--ar-iters|--fit-iters|--kappa|--ar-kappa-factor)
                 [[ $task != pca ]] || { echo "Invalid option for PCA: $flag" >&2; return 2; } ;;
             --target-duration|--max-frames)
@@ -89,6 +91,10 @@ _kpms_slurm_job() {
         set -- "${@:1:$#-2}"
     fi
     (( $# >= 1 )) || { echo 'Expected FILE [FILE ...]' >&2; return 2; }
+    if [[ $task != pca && ! $latent =~ ^[1-9][0-9]*$ ]]; then
+        echo 'Supply --latent-dim N after inspecting pca_scree.pdf' >&2
+        return 2
+    fi
     [[ -z $latent ]] || fit_options+=("--latent-dim=$latent")
     [[ -z $kappa ]] || fit_options+=("--kappa=$kappa")
 
@@ -115,7 +121,7 @@ _kpms_slurm_job() {
     esac
 
     fit_options+=(--train-seconds="$train_seconds" --stride="$stride")
-    model+=(--skip-start-seconds=1 --interpolate-gap-frames=5 "$precision" "${fit_options[@]}" -- "$@")
+    model+=(--skip-start-seconds=1 "$precision" "${fit_options[@]}" -- "$@")
     # Quote each job argument, then escape it for create-slurm's double-quoted --wrap.
     cmd=$(python3 -c 'import shlex, sys; print(shlex.join(sys.argv[1:]))' "${model[@]}") || return
     cmd=$(printf '%s' "$cmd" | sed 's/[\\$"`]/\\&/g') || return

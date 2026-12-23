@@ -180,7 +180,7 @@ class ConsensusMovieTests(unittest.TestCase):
         source.touch()
         with patch("markolab_segment.cli.fit_syllables", return_value=source) as fit:
             fit.__name__ = "fit_syllables"
-            result = CliRunner().invoke(cli, ["--consensus-movies", "--consensus-movie-dir",
+            result = CliRunner().invoke(cli, ["--latent-dim=6", "--consensus-movies", "--consensus-movie-dir",
                                               str(self.project / "new_movies"), str(source)])
             self.assertEqual(result.exit_code, 0, result.output)
             self.assertTrue(fit.call_args.kwargs["consensus_movies"])

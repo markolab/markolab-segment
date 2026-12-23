@@ -283,7 +283,7 @@ class ConfidenceTests(unittest.TestCase):
                 f"markolab_segment.cli.{function}", return_value=self.source,
             ) as run:
                 run.__name__ = function
-                result = CliRunner().invoke(command, options)
+                result = CliRunner().invoke(command, ["--latent-dim=6", *options])
                 self.assertEqual(result.exit_code, 0, result.output)
                 self.assertEqual(run.call_args.kwargs["stride"], 3)
                 self.assertEqual(run.call_args.kwargs["train_seconds"], 45)
@@ -292,7 +292,7 @@ class ConfidenceTests(unittest.TestCase):
                 self.assertEqual(run.call_args.kwargs["error_slope"], -1.)
                 self.assertEqual(run.call_args.kwargs["error_intercept"], .5)
                 self.assertEqual(run.call_args.kwargs["added_noise_level"], .2)
-                result = CliRunner().invoke(command, [str(self.source)])
+                result = CliRunner().invoke(command, ["--latent-dim=6", str(self.source)])
                 self.assertEqual(result.exit_code, 0, result.output)
                 self.assertIsNone(run.call_args.kwargs["added_noise_level"])  # Defaults vary by stage.
                 self.assertEqual(run.call_args.kwargs["stride"], 1)

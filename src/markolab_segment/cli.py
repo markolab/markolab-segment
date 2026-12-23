@@ -258,8 +258,6 @@ def _recording_options(command):
                           "Stage-specific flags take precedence. Use 0 to disable all noise."),
         click.option("--pca-noise-level", type=click.FloatRange(min=0),
                      help=f"Noise for PCA and centroid estimation (default {ADDED_NOISE_LEVEL:g})."),
-        click.option("--latent-dim", type=click.IntRange(min=1),
-                     help="Override the smallest number of pose PCs explaining at least 90% variance."),
         click.option("--nan-warning-threshold", type=click.FloatRange(min=0, max=1),
                      default=NAN_WARNING_THRESHOLD,
                      help="Warn when a landmark is missing in more than this fraction of a training clip."),
@@ -358,6 +356,8 @@ def _sampler_options(command):
 @_recording_options
 @_inferred_fps
 @_sampler_options
+@click.option("--latent-dim", type=click.IntRange(min=1),
+              help="Number of pose PCs to use. Required for new fits. Checkpoints reuse their saved dimension.")
 @click.option("--train-seconds", type=click.FloatRange(min=0), default=0,
               help="Training clip length in seconds per recording half. Use 0 for all usable frames.")
 @click.option("--num-models", type=click.IntRange(min=1), default=DEFAULT_NUM_MODELS,
@@ -422,6 +422,8 @@ def cli(sources, verbose, single_precision, **options):
         for option in ("interpolate_gap_frames", "skip_start_seconds", "min_segment_frames", "num_models"):
             if context.get_parameter_source(option) == click.core.ParameterSource.DEFAULT:
                 options.pop(option)  # Reuse the checkpoint's preprocessing and selected model.
+    elif options["latent_dim"] is None:
+        raise click.UsageError("New fits require --latent-dim. Choose it after inspecting pca_scree.pdf.")
     _run(fit_syllables, sources, verbose, options, single_precision)
 
 
@@ -429,6 +431,8 @@ def cli(sources, verbose, single_precision, **options):
 @_recording_options
 @_inferred_fps
 @_sampler_options
+@click.option("--latent-dim", type=click.IntRange(min=1), required=True,
+              help="Number of pose PCs to use, chosen after inspecting pca_scree.pdf.")
 @click.option("--train-seconds", type=click.FloatRange(min=0), default=SCAN_TRAIN_SECONDS,
               help="Training clip length per recording half. Use 0 for all usable frames.")
 @click.option("--max-frames", type=click.IntRange(min=0), default=0,
@@ -437,6 +441,7 @@ def cli(sources, verbose, single_precision, **options):
 @click.option("--output", type=click.Path(file_okay=False, path_type=Path),
               help="Alias for --runs-dir.")
 @click.option("--kappa", "kappas", multiple=True, default=SCAN_KAPPAS,
+              show_default="10 log-spaced values from 1,000 to 1,000,000",
               type=click.FloatRange(min=0, min_open=True),
               help="Final-model kappa candidate. Repeat to supply a replacement grid.")
 @click.option("--continue-on-nan", is_flag=True,
@@ -462,6 +467,8 @@ def scan_cli(sources, verbose, single_precision, **options):
 @click.command(context_settings={"show_default": True})
 @_recording_options
 @_inferred_fps
+@click.option("--latent-dim", type=click.IntRange(min=1),
+              help="Optionally plot more than the first 10 pose PCs.")
 @click.option("--train-seconds", type=click.FloatRange(min=0), default=0,
               help="Clip length per recording half for PCA. The default of 0 uses all usable frames at the chosen stride.")
 def pca_cli(sources, verbose, single_precision, **options):

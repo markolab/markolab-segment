@@ -1,10 +1,10 @@
 """Run sequential kappa scans on one GPU and record NaNs by candidate.
 
-    python scripts/kpms-nan-grid.py --kappa 100 --kappa 1000 FILE [FILE ...]
+    python scripts/kpms-nan-grid.py --latent-dim 6 --kappa 100 --kappa 1000 FILE [FILE ...]
 
 Repeat --noise, --scale or --precision to replace that axis. Other arguments
-go to markolab-segment-kappa-scan, including --stride, --latent-dim and --seed.
-Without --kappa the normal nine candidates are used.
+go to markolab-segment-kappa-scan, including --stride and --seed.
+Without --kappa the normal ten candidates are used.
 """
 
 import argparse
@@ -42,6 +42,7 @@ def collect(directory, code):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                      allow_abbrev=False, usage="%(prog)s [options] [scan options] FILE [FILE ...]")
+    parser.add_argument("--latent-dim", type=int, required=True, help="Number of pose PCs chosen after PCA")
     parser.add_argument("--noise", type=float, action="append",
                         help=f"Added noise half-width (default {', '.join(map(str, DEFAULT_NOISE_LEVELS))})")
     parser.add_argument("--scale", type=float, action="append", help="Coordinate multiplier (default 1, 10, 100, 1000)")
@@ -54,6 +55,8 @@ def main():
     args, scan = parser.parse_known_args()
     if not scan:
         parser.error("Provide the input Parquet file(s).")
+    if args.latent_dim < 1:
+        parser.error("--latent-dim must be positive.")
     if args.max_frames < 0:
         parser.error("--max-frames must be nonnegative.")
     if any(not math.isfinite(v) or v < 0 for v in args.noise or []):
@@ -83,7 +86,8 @@ def main():
     failed = False
     for i, (noise, scale, precision) in enumerate(grid, 1):
         name = f"{i:02d}_noise-{noise:g}_scale-{scale:g}_{precision}"
-        cmd = ["markolab-segment-kappa-scan", "--continue-on-nan", "--added-noise-level", str(noise),
+        cmd = ["markolab-segment-kappa-scan", "--latent-dim", str(args.latent_dim),
+               "--continue-on-nan", "--added-noise-level", str(noise),
                "--coordinate-scale", str(scale), PRECISIONS[precision], "--max-frames", str(args.max_frames), *scan]
         if args.dry_run:
             print(shlex.join(cmd))

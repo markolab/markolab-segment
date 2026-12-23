@@ -36,34 +36,36 @@ class NoiseScheduleTests(unittest.TestCase):
                 with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
                     km._noise_schedule(**{key: bad})
 
-    def test_auto_dimension_uses_first_component_reaching_target(self):
-        for ratios, expected in (([.9, .1], 1), ([.7, .19, .11], 3), ([.6, .31, .09], 2)):
-            self.assertEqual(km._pca_dimension(SimpleNamespace(explained_variance_ratio_=ratios)), expected)
-        for ratios in ([], [.8], [.5, np.nan]):
-            with self.assertRaises(ValueError):
-                km._pca_dimension(SimpleNamespace(explained_variance_ratio_=ratios))
+    def test_new_models_require_explicit_dimension(self):
+        for cmd, function in ((cli, km.fit_syllables), (scan_cli, km.scan_kappa)):
+            result = CliRunner().invoke(cmd, [str(self.source)])
+            self.assertEqual(result.exit_code, 2)
+            self.assertIn("--latent-dim", result.output)
+            with self.assertRaisesRegex(ValueError, "--latent-dim"):
+                function(self.source)
 
-    def test_cli_passes_auto_dimension_and_noise_flags(self):
+    def test_cli_passes_dimension_and_noise_flags(self):
         for cmd, name in ((cli, "fit_syllables"), (scan_cli, "scan_kappa"), (pca_cli, "check_pca")):
             with patch("markolab_segment.cli." + name, return_value=self.root) as target:
                 target.__name__ = name
                 flags = ["--pca-noise-level", ".02"]
                 if cmd is not pca_cli:
-                    flags.extend(["--ar-noise-level=.12", "--slds-noise-level=0"])
+                    flags.extend(["--latent-dim=7", "--ar-noise-level=.12", "--slds-noise-level=0"])
                 result = CliRunner().invoke(cmd, [*flags, str(self.source)])
                 self.assertEqual(result.exit_code, 0, result.output)
                 args = target.call_args.kwargs
-                self.assertIsNone(args["latent_dim"])
+                self.assertEqual(args["latent_dim"], None if cmd is pca_cli else 7)
                 self.assertIsNone(args["fps"])
                 self.assertEqual(args["pca_noise_level"], .02)
                 if cmd is not pca_cli:
                     self.assertEqual((args["ar_noise_level"], args["slds_noise_level"]), (.12, 0.))
                     self.assertEqual(args["ar_iters"], 50)
                 if cmd is cli:
+                    self.assertEqual(args["apply_batch_size"], 16)
                     self.assertEqual((args["kappa"], args["ar_kappa_factor"]), (500000, 10))
                     self.assertEqual((args["fit_iters"], args["num_models"]), (500, 5))
                 if cmd is scan_cli:
-                    self.assertIn(500000., args["kappas"])
+                    np.testing.assert_allclose(args["kappas"], np.logspace(3, 6, 10))
                     self.assertEqual((args["target_duration"], args["fit_iters"]), (.45, 100))
 
     def prepare(self, noise, mismatch=False):
@@ -97,12 +99,12 @@ class NoiseScheduleTests(unittest.TestCase):
         )
         with patch.object(km, "_save_pca_scree"):
             prepared = km._prepare_fit(kpms, self.root, tracks, list(km.ANTERIOR + km.POSTERIOR),
-                                       km.ANTERIOR, km.POSTERIOR, 100., None,
+                                       km.ANTERIOR, km.POSTERIOR, 100., 3,
                                        confidences=confidences, noise=noise)
         self.assertIn("clip", tracks)
         self.assertIn("clip", confidences)
         self.assertEqual(json.loads((self.root / "noise_schedule.json").read_text()), noise)
-        self.assertEqual(config["ar_hypparams"]["latent_dim"], 2)
+        self.assertEqual(config["ar_hypparams"]["latent_dim"], 3)
         self.assertEqual(config["nlags"], 3)
         self.assertEqual(config["PCA_fitting_num_frames"], 20)
         self.assertEqual(kpms.fit_pca.call_args.kwargs["PCA_fitting_num_frames"], 20)

@@ -56,14 +56,32 @@ class SlurmTests(unittest.TestCase):
 
     def test_shared_defaults(self):
         for task in ("pca", "kappa_scan", "train"):
-            params, _ = self.job(task, *self.files)
+            options = [] if task == "pca" else ["--latent-dim", "7"]
+            params, slurm = self.job(task, *options, *self.files)
+            self.assertNotIn("--interpolate-gap-frames", slurm[-1])
+            self.assertEqual(params["min_segment_frames"], 25)
+            self.assertEqual(params["interpolate_gap_frames"], 5)
             self.assertEqual(params["stride"], 1)
             self.assertTrue(params["single_precision"])
-            self.assertIsNone(params["latent_dim"])
+            self.assertEqual(params["latent_dim"], None if task == "pca" else 7)
+            self.assertIsNone(params["fps"])
             self.assertIsNone(params["added_noise_level"])
         self.assertEqual(params["kappa"], 500000.)
         self.assertTrue(params["posterior_average"])
-        self.assertEqual(params["apply_batch_size"], 100)
+        self.assertEqual(params["apply_batch_size"], 16)
+
+    def test_model_jobs_require_dimension_before_submission(self):
+        for task in ("kappa_scan", "train"):
+            self.job(task, *self.files, fails=True)
+            self.job(task, "--latent-dim=0", *self.files, fails=True)
+
+    def test_segment_overrides(self):
+        for task in ("pca", "kappa_scan", "train"):
+            params, _ = self.job(task, "--latent-dim=6", "--min-segment-frames=10", "--interpolate-gap-frames", "0",
+                                 "--gap-factor=1.5", *self.files)
+            self.assertEqual(params["min_segment_frames"], 10)
+            self.assertEqual(params["interpolate_gap_frames"], 0)
+            self.assertEqual(params["gap_factor"], 1.5)
 
     def test_pca_is_cpu_only(self):
         _, slurm = self.job("pca", *self.files)
@@ -74,20 +92,20 @@ class SlurmTests(unittest.TestCase):
     def test_gpu_constraints(self):
         large = {"H200", "H100", "A100-80GB"}
         for task in ("kappa_scan", "train"):
-            _, slurm = self.job(task, *self.files)
+            _, slurm = self.job(task, "--latent-dim=6", *self.files)
             self.assertEqual(set(slurm[slurm.index("--constraint") + 1].split("|")),
                              large | {"A100-40GB", "L40S", "V100-32GB"})
-            _, slurm = self.job(task, "--large-gpu", *self.files)
+            _, slurm = self.job(task, "--large-gpu", "--latent-dim=6", *self.files)
             self.assertEqual(set(slurm[slurm.index("--constraint") + 1].split("|")), large)
 
     def test_legacy_arguments_and_mixed_precision(self):
         params, _ = self.job("train", "--double-precision-ar", "--added-noise-level=.2",
-                             "--apply-batch-size", "16", "--no-posterior-average", *self.files, "6", "5e5")
+                             "--apply-batch-size", "8", "--no-posterior-average", *self.files, "6", "5e5")
         self.assertEqual((params["latent_dim"], params["kappa"]), (6, 500000.))
         self.assertTrue(params["single_precision"] and params["double_precision_ar"])
         self.assertEqual(params["added_noise_level"], .2)
         self.assertFalse(params["posterior_average"])
-        self.assertEqual(params["apply_batch_size"], 16)
+        self.assertEqual(params["apply_batch_size"], 8)
         params, _ = self.job("kappa_scan", "--double-precision", *self.files, "7")
         self.assertEqual(params["latent_dim"], 7)
         self.assertFalse(params["single_precision"])
@@ -95,7 +113,7 @@ class SlurmTests(unittest.TestCase):
     def test_overrides_and_validation(self):
         args, slurm = self.job("kappa_scan", "--large-gpu", "--ar-noise-level=.2", "--slds-noise-level", "0",
                                "--pca-noise-level=.01", "--kappa", "1e5", "--kappa=4e5", "--target-duration=.43",
-                               "--error-slope", "-.5", "--confidence-threshold", ".4", "--", *self.files)
+                               "--error-slope", "-.5", "--confidence-threshold", ".4", "--latent-dim=6", "--", *self.files)
         self.assertEqual(args["kappas"], (100000, 400000))
         self.assertEqual((args["ar_noise_level"], args["slds_noise_level"], args["pca_noise_level"]), (.2, 0., .01))
         self.assertEqual(args["confidence_threshold"], .4)

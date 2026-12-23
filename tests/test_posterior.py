@@ -255,14 +255,14 @@ class PosteriorTests(unittest.TestCase):
         source.touch()
         with patch("markolab_segment.cli.fit_syllables", return_value=self.output) as fit:
             fit.__name__ = "fit_syllables"
-            result = CliRunner().invoke(cli, ["--posterior-average", "--posterior-burn-in=50",
+            result = CliRunner().invoke(cli, ["--latent-dim=6", "--posterior-average", "--posterior-burn-in=50",
                 "--posterior-samples=20", "--posterior-steps-per-sample=3", str(source)])
             self.assertEqual(result.exit_code, 0, result.output)
             self.assertTrue(fit.call_args.kwargs["posterior_average"])
             self.assertIsNone(fit.call_args.kwargs["consensus_movies"])
             self.assertEqual((fit.call_args.kwargs["posterior_burn_in"], fit.call_args.kwargs["posterior_samples"],
                               fit.call_args.kwargs["posterior_steps_per_sample"]), (50, 20, 3))
-            result = CliRunner().invoke(cli, ["--posterior-average", "--no-consensus-movies", str(source)])
+            result = CliRunner().invoke(cli, ["--latent-dim=6", "--posterior-average", "--no-consensus-movies", str(source)])
             self.assertEqual(result.exit_code, 0, result.output)
             self.assertFalse(fit.call_args.kwargs["consensus_movies"])
         with self.assertRaisesRegex(ValueError, "requires --apply-checkpoint"):
