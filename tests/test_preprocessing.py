@@ -96,6 +96,26 @@ class PreprocessingTests(unittest.TestCase):
             self.assertEqual(prepare.call_args.kwargs["min_segment_frames"], 10)
             self.assertNotIn("sources", prepare.call_args.kwargs)
 
+    def test_scan_cli_grid(self):
+        cases = [
+            ([], np.geomspace(1e3, 1e6, 10)),
+            (["--kappa-min=100"], np.geomspace(100, 1e6, 10)),
+            (["--kappa-min=1e2", "--kappa-max=1e5", "--num-kappas=4"], [100, 1000, 10000, 100000]),
+            (["--kappa=10", "--kappa=30"], [10, 30]),
+        ]
+        for flags, expected in cases:
+            with self.subTest(flags=flags), patch("markolab_segment.cli._run") as run:
+                result = CliRunner().invoke(scan_cli, ["--latent-dim=6", *flags, str(self.source)])
+                self.assertEqual(result.exit_code, 0, result.output)
+                np.testing.assert_allclose(run.call_args.args[3]["kappas"], expected)
+
+    def test_scan_cli_invalid_grid(self):
+        for flags in (["--num-kappas=1"], ["--kappa-min=0"], ["--kappa-max=inf"], ["--kappa-max=1000"],
+                      ["--kappa=10", "--kappa=30", "--num-kappas=10"]):
+            with self.subTest(flags=flags):
+                result = CliRunner().invoke(scan_cli, ["--latent-dim=6", *flags, str(self.source)])
+                self.assertEqual(result.exit_code, 2, result.output)
+
     def test_model_cli_precision_is_scoped_to_the_command(self):
         def check_precision(sources, **options):
             self.assertEqual(options.get("double_precision_ar", False), "--double-precision-ar" in flags)

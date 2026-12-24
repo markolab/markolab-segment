@@ -8,6 +8,7 @@ import sys
 from time import monotonic
 
 import click
+import numpy as np
 
 from .kpmoseq import (
     ADDED_NOISE_LEVEL,
@@ -440,10 +441,14 @@ def cli(sources, verbose, single_precision, **options):
                    "Also cap model frames after filling gaps. Use 0 for all rows.")
 @click.option("--output", type=click.Path(file_okay=False, path_type=Path),
               help="Alias for --runs-dir.")
-@click.option("--kappa", "kappas", multiple=True, default=SCAN_KAPPAS,
-              show_default="10 log-spaced values from 1,000 to 1,000,000",
-              type=click.FloatRange(min=0, min_open=True),
-              help="Final-model kappa candidate. Repeat to supply a replacement grid.")
+@click.option("--kappa-min", type=click.FloatRange(min=0, min_open=True), default=SCAN_KAPPAS[0],
+              help="Smallest final-model kappa to scan.")
+@click.option("--kappa-max", type=click.FloatRange(min=0, min_open=True), default=SCAN_KAPPAS[-1],
+              help="Largest final-model kappa to scan.")
+@click.option("--num-kappas", type=click.IntRange(min=2), default=len(SCAN_KAPPAS),
+              help="Number of log-spaced candidates, including both endpoints.")
+@click.option("--kappa", "kappas", multiple=True, type=click.FloatRange(min=0, min_open=True),
+              help="Repeat to specify individual candidates instead of a range.")
 @click.option("--continue-on-nan", is_flag=True,
               help="Log each candidate in fit_status.csv and continue after sampler NaNs. "
                    "Only completed fits contribute to the duration plot and summary.")
@@ -453,7 +458,7 @@ def cli(sources, verbose, single_precision, **options):
               help="AR fitting iterations per candidate.")
 @click.option("--fit-iters", type=click.IntRange(min=1), default=SCAN_FIT_ITERS,
               help="Additional full-model iterations per candidate.")
-def scan_cli(sources, verbose, single_precision, **options):
+def scan_cli(sources, verbose, single_precision, kappas, kappa_min, kappa_max, num_kappas, **options):
     """Compare median duration (seconds) and syllable diversity across kappas.
 
     syllable_counts.csv records each completed AR and SLDS stage. summary.csv
@@ -461,6 +466,16 @@ def scan_cli(sources, verbose, single_precision, **options):
     Common syllables cover at least 0.5% of frames each. A warning flags
     top-five coverage of 90% or more.
     """
+    if kappas:
+        context = click.get_current_context()
+        for name in ("kappa_min", "kappa_max", "num_kappas"):
+            if context.get_parameter_source(name) != click.core.ParameterSource.DEFAULT:
+                raise click.UsageError("--kappa cannot be combined with --kappa-min, --kappa-max or --num-kappas.")
+    else:
+        if not kappa_min < kappa_max < np.inf:
+            raise click.UsageError("Provide finite endpoints with --kappa-min less than --kappa-max.")
+        kappas = tuple(np.geomspace(kappa_min, kappa_max, num_kappas))
+    options["kappas"] = kappas
     _run(scan_kappa, sources, verbose, options, single_precision)
 
 

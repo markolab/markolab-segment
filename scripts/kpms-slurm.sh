@@ -3,6 +3,7 @@
 # make_kpmoseq_kappa_scan --latent-dim N [OPTIONS] FILE [FILE ...]
 # make_kpmoseq_train      --latent-dim N [OPTIONS] FILE [FILE ...]
 # Choose N from pca_scree.pdf. Legacy trailing LATENT_DIM (scan) or LATENT_DIM KAPPA (train) also work.
+# Scans use --kappa-min 1e3 --kappa-max 1e6 --num-kappas 10 (log-spaced), or repeat --kappa for a custom list.
 # Use -- before the inputs to force all remaining tokens to be file names.
 # All three commands accept --min-segment-frames, --interpolate-gap-frames and --gap-factor.
 # Default GPU jobs use stride 1, float32, and uniform half-widths 0.001/0.10/0.001
@@ -48,7 +49,7 @@ _kpms_slurm_job() {
             --min-segment-frames|--interpolate-gap-frames|--gap-factor) ;;
             --ar-noise-level|--slds-noise-level|--seed|--ar-iters|--fit-iters|--kappa|--ar-kappa-factor)
                 [[ $task != pca ]] || { echo "Invalid option for PCA: $flag" >&2; return 2; } ;;
-            --target-duration|--max-frames)
+            --target-duration|--max-frames|--kappa-min|--kappa-max|--num-kappas)
                 [[ $task == kappa_scan ]] || { echo "$flag requires the scan wrapper" >&2; return 2; } ;;
             --num-models|--save-every|--apply-iters|--apply-batch-size|--posterior-burn-in|\
             --posterior-samples|--posterior-steps-per-sample)

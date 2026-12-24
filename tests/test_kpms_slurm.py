@@ -110,6 +110,13 @@ class SlurmTests(unittest.TestCase):
         self.assertEqual(params["latent_dim"], 7)
         self.assertFalse(params["single_precision"])
 
+    def test_scan_range(self):
+        flags = ["--kappa-min=1e2", "--kappa-max", "1e5", "--num-kappas=4"]
+        args, _ = self.job("kappa_scan", "--latent-dim=6", *flags, *self.files)
+        self.assertEqual((args["kappa_min"], args["kappa_max"], args["num_kappas"]), (100, 100000, 4))
+        for task in ("pca", "train"):
+            self.job(task, "--latent-dim=6", *flags, *self.files, fails=True)
+
     def test_overrides_and_validation(self):
         args, slurm = self.job("kappa_scan", "--large-gpu", "--ar-noise-level=.2", "--slds-noise-level", "0",
                                "--pca-noise-level=.01", "--kappa", "1e5", "--kappa=4e5", "--target-duration=.43",
