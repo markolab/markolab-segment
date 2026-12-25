@@ -20,7 +20,7 @@ _kpms_slurm_job() {
     local task=$1
     shift
     local flag value cmd stride=3 train_seconds=0 precision=--single-precision
-    local apply_batch_size=16 apply_mode=--apply-parallel movies=1 legacy=1 latent= kappa=
+    local apply_batch_size=64 apply_mode=--apply-parallel movies=1 legacy=1 latent= kappa=
     local large_gpus='H200|H100|A100-80GB'
     # depth-keys uses CUDA 12. Remove V100-32GB if upgrading to CUDA 13.
     local gpu_constraint="$large_gpus|A100-40GB|L40S|V100-32GB"

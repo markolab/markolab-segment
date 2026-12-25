@@ -285,7 +285,7 @@ def _recording_options(command):
 @click.option("--reference-peak", type=(click.IntRange(min=1), click.FloatRange(min=0, min_open=True)),
               metavar="FRAMES GIB", help="Use the training frames and peak GPU GiB of a comparable fit.")
 @click.option("--apply-batch-size", type=click.IntRange(min=1), default=APPLY_BATCH_SIZE,
-              help="Number of segments labeled together. Use 16 to match the Slurm training wrapper.")
+              help="Number of segments labeled together. The default matches the Slurm training wrapper.")
 @click.option("--reference-apply-peak", type=(click.IntRange(min=1), click.FloatRange(min=0, min_open=True)),
               metavar="BATCH_FRAMES GIB", help="Largest unpadded batch and peak GPU GiB from a comparable "
               "hard-label inference run in a fresh process.")

@@ -68,7 +68,7 @@ class SlurmTests(unittest.TestCase):
             self.assertIsNone(params["added_noise_level"])
         self.assertEqual(params["kappa"], 500000.)
         self.assertTrue(params["posterior_average"])
-        self.assertEqual(params["apply_batch_size"], 16)
+        self.assertEqual(params["apply_batch_size"], 64)
 
     def test_model_jobs_require_dimension_before_submission(self):
         for task in ("kappa_scan", "train"):

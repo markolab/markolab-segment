@@ -61,7 +61,7 @@ class NoiseScheduleTests(unittest.TestCase):
                     self.assertEqual((args["ar_noise_level"], args["slds_noise_level"]), (.12, 0.))
                     self.assertEqual(args["ar_iters"], 50)
                 if cmd is cli:
-                    self.assertEqual(args["apply_batch_size"], 16)
+                    self.assertEqual(args["apply_batch_size"], 64)
                     self.assertEqual((args["kappa"], args["ar_kappa_factor"]), (500000, 10))
                     self.assertEqual((args["fit_iters"], args["num_models"]), (500, 5))
                 if cmd is scan_cli:
