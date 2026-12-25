@@ -24,7 +24,7 @@ class NoiseScheduleTests(unittest.TestCase):
 
     def test_defaults_legacy_and_per_stage_overrides(self):
         self.assertEqual(km._noise_schedule(), {
-            "pca_noise_level": .001, "ar_noise_level": .10, "slds_noise_level": .001,
+            "pca_noise_level": .001, "ar_noise_level": .3, "slds_noise_level": .001,
         })
         for level in (0., .001, .3):
             self.assertEqual(set(km._noise_schedule(level).values()), {level})
@@ -86,7 +86,7 @@ class NoiseScheduleTests(unittest.TestCase):
             scores = confidences.pop("clip")[indices]
             mask = np.ones((2, 11))
             mask[1, -2:] = 0
-            if mismatch and added_noise_level == .1:
+            if mismatch and added_noise_level == noise["ar_noise_level"]:
                 scores = scores * .7
             return {"Y": y, "mask": mask, "conf": scores}, (["clip"] * 2, [[0, 11], [9, 18]])
 

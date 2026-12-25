@@ -45,7 +45,7 @@ class StabilityTests(unittest.TestCase):
         with patch.dict("sys.modules", {"jax": None, "keypoint_moseq": None}):
             result = CliRunner().invoke(diagnostics_cli, [
                 "--skip-start-seconds", "0", "--coordinate-scale", "100", "--min-segment-frames", "25",
-                str(self.source),
+                "--stride", "1", str(self.source),
             ], catch_exceptions=False)
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(self.source.read_bytes(), before)
@@ -97,7 +97,7 @@ class StabilityTests(unittest.TestCase):
         # All candidates meet the loss budget. Only the five-frame gap is worth splitting.
         ticks = np.delete(np.arange(10_000), [1000, 2000, 3000, 4000, *range(5000, 5005)])
         self.frames(ticks).to_parquet(self.source)
-        run = diagnose_stability(self.source, fps=100, skip_start_seconds=0)
+        run = diagnose_stability(self.source, fps=100, stride=1, skip_start_seconds=0)
         table = pd.read_csv(run / "settings.csv")
         best = table.loc[table.recommended].iloc[0]
         self.assertEqual((best.segments, best.extra_splits, best.bridged_source_frames), (2, 1, 4))

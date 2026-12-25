@@ -275,7 +275,7 @@ class ConfidenceTests(unittest.TestCase):
 
     def test_all_commands_collect_recording_options(self):
         self.frames.to_parquet(self.source)
-        options = ["--stride=3", "--train-seconds=45", "--confidence-threshold=.6", "--confidence-template=score_{part}",
+        options = ["--stride=1", "--train-seconds=45", "--confidence-threshold=.6", "--confidence-template=score_{part}",
                    "--error-slope=-1", "--error-intercept=.5", "--added-noise-level=.2", str(self.source)]
         for command, function in ((cli, "fit_syllables"), (scan_cli, "scan_kappa"),
                                   (pca_cli, "check_pca")):
@@ -285,7 +285,7 @@ class ConfidenceTests(unittest.TestCase):
                 run.__name__ = function
                 result = CliRunner().invoke(command, ["--latent-dim=6", *options])
                 self.assertEqual(result.exit_code, 0, result.output)
-                self.assertEqual(run.call_args.kwargs["stride"], 3)
+                self.assertEqual(run.call_args.kwargs["stride"], 1)
                 self.assertEqual(run.call_args.kwargs["train_seconds"], 45)
                 self.assertEqual(run.call_args.kwargs["confidence_threshold"], .6)
                 self.assertEqual(run.call_args.kwargs["confidence_template"], "score_{part}")
@@ -295,7 +295,7 @@ class ConfidenceTests(unittest.TestCase):
                 result = CliRunner().invoke(command, ["--latent-dim=6", str(self.source)])
                 self.assertEqual(result.exit_code, 0, result.output)
                 self.assertIsNone(run.call_args.kwargs["added_noise_level"])  # Defaults vary by stage.
-                self.assertEqual(run.call_args.kwargs["stride"], 1)
+                self.assertEqual(run.call_args.kwargs["stride"], 3)
                 self.assertEqual(run.call_args.kwargs["interpolate_gap_frames"], 5)
                 self.assertEqual(run.call_args.kwargs["skip_start_seconds"], 1)
 

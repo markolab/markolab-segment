@@ -61,7 +61,7 @@ class SlurmTests(unittest.TestCase):
             self.assertNotIn("--interpolate-gap-frames", slurm[-1])
             self.assertEqual(params["min_segment_frames"], 25)
             self.assertEqual(params["interpolate_gap_frames"], 5)
-            self.assertEqual(params["stride"], 1)
+            self.assertEqual(params["stride"], 3)
             self.assertTrue(params["single_precision"])
             self.assertEqual(params["latent_dim"], None if task == "pca" else 7)
             self.assertIsNone(params["fps"])

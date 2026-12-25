@@ -49,7 +49,7 @@ RECONSTRUCTION_CONFIDENCE_FACTOR = 0.8
 ERROR_SLOPE = -0.5
 ERROR_INTERCEPT = 0.25
 ADDED_NOISE_LEVEL = 0.001
-AR_NOISE_LEVEL = 0.10
+AR_NOISE_LEVEL = 0.3
 DEFAULT_KAPPA = 500_000.0
 ANTERIOR = ("left_shoulder", "right_shoulder")
 POSTERIOR = ("left_hip", "right_hip")
@@ -78,7 +78,7 @@ DEFAULT_SKELETON = (
     ("tail_base", "tail_middle"),
     ("tail_middle", "tail_tip"),
 )
-DEFAULT_STRIDE = 1
+DEFAULT_STRIDE = 3
 DEFAULT_NUM_MODELS = 5
 DEFAULT_INTERPOLATE_GAP_FRAMES = 5
 DEFAULT_SKIP_START_SECONDS = 1
@@ -140,6 +140,8 @@ def _save_preprocessing(project, normalization, *, fps, stride, sources=(), sess
         **options, "fps": fps, "stride": stride,
         "session_key": session_key, "timestamp_key": timestamp_key,
     }
+    if stride > 1:
+        recipe["anti_alias"] = True
     if sources:
         recipe["sources"] = [str(path.resolve()) for path in sources]
     if normalization is not None:
@@ -157,6 +159,22 @@ def _save_preprocessing(project, normalization, *, fps, stride, sources=(), sess
         except PackageNotFoundError:
             continue
     (project / "versions.json").write_text(json.dumps(versions, indent=2) + "\n")
+
+
+def _filter_segment(coordinates, segment_frames, sos):
+    """Low-pass each landmark without crossing rejected observations or missing ticks."""
+    from scipy.signal import sosfiltfilt
+
+    filtered = coordinates.copy()
+    consecutive = np.diff(segment_frames) == 1
+    for track in filtered.transpose(1, 0, 2):
+        valid = np.isfinite(track).all(axis=1)
+        connected = consecutive & valid[:-1] & valid[1:]
+        bounds = np.r_[0, np.flatnonzero(~connected) + 1, len(track)]
+        for i in np.flatnonzero(np.diff(bounds) > 30):
+            span = track[bounds[i]:bounds[i + 1]]
+            span[:] = sosfiltfilt(sos, span.astype(np.float64, copy=False), axis=0, padtype="odd", padlen=30)
+    return filtered
 
 
 def _sample_segment(times, coordinates, stride, frame_numbers, confidences=None):
@@ -253,7 +271,7 @@ def _prepare_recordings(
     vehicle_label=VEHICLE_LABEL, size_factors=None, exclude_subjects=(),
     confidence_template=CONFIDENCE_TEMPLATE, confidence_threshold=CONFIDENCE_THRESHOLD,
     movie_include_tail=False, max_frames=0,
-    selected_sessions=None, require_all_landmarks=True, clip_frame_counts=None,
+    selected_sessions=None, require_all_landmarks=True, clip_frame_counts=None, anti_alias=True,
 ):
     if fps is not None and (not np.isfinite(fps) or fps <= 0):
         raise ValueError("Provide a finite positive source frame rate.")
@@ -416,6 +434,12 @@ def _prepare_recordings(
     if fps is None:
         fps = _infer_source_fps(recordings[timestamp_key], excluded_sessions, skip_start_seconds)
         logger.info("Inferred source rate %.6g Hz from %s", fps, timestamp_key)
+    sos = None
+    if stride > 1 and anti_alias:
+        from scipy.signal import butter
+
+        # The new Nyquist frequency as a fraction of the native Nyquist.
+        sos = butter(4, 1.0 / stride, btype="lowpass", output="sos")
     skipped_short = skipped_missing = 0
     skipped_warmup = 0
     bridged_gaps = 0
@@ -477,8 +501,11 @@ def _prepare_recordings(
                 stop = min(stop, frame_numbers.searchsorted(frame_numbers[start] + remaining_frames * stride))
             segment = slice(start, stop)
             segment_frames = frame_numbers[segment]
+            coordinates = xyz[segment]
+            if sos is not None:
+                coordinates = _filter_segment(coordinates, segment_frames, sos)
             sampled_times, display_pose, label_indices, sampled_scores = _sample_segment(
-                times[segment], xyz[segment], stride, segment_frames,
+                times[segment], coordinates, stride, segment_frames,
                 scores[segment] if scores is not None else None,
             )
             pose = display_pose[:, :len(parts)]
@@ -1905,7 +1932,7 @@ def _align_movie_bout(pose, model_center, torso, onset, heading, *, anterior=(),
 
 def fit_syllables(
     source, *, output=None, syllable_key=SYLLABLE_KEY, session_key=SESSION_KEY,
-    timestamp_key=TIMESTAMP_KEY, fps=None, stride=DEFAULT_STRIDE, anterior=ANTERIOR, posterior=POSTERIOR,
+    timestamp_key=TIMESTAMP_KEY, fps=None, stride=None, anterior=ANTERIOR, posterior=POSTERIOR,
     latent_dim=None, kappa=DEFAULT_KAPPA, ar_kappa_factor=AR_KAPPA_FACTOR, ar_iters=50,
     fit_iters=500, apply_iters=100, serial=False, verbose=False, runs_dir=None, skeleton_edges=(),
     apply_batch_size=APPLY_BATCH_SIZE, apply_checkpoint=None, apply_serial=None,
@@ -1920,6 +1947,9 @@ def fit_syllables(
     **recording_options,
 ):
     """Fit syllables across the input Parquets and write one label table on their combined frame grid."""
+    if stride is None:
+        # Checkpoints without a preprocessing recipe historically defaulted to stride 1.
+        stride = DEFAULT_STRIDE if apply_checkpoint is None else 1
     if num_models is None:
         num_models = DEFAULT_NUM_MODELS if apply_checkpoint is None else 1
     sources = _parquet_paths(source)
@@ -1998,6 +2028,8 @@ def fit_syllables(
         recording_options["coordinate_scale"] = metrics.get("coordinate_scale", 1.0)
         # Older fits without a saved cutoff used a ten-frame minimum.
         recording_options.setdefault("min_segment_frames", 10)
+        # Checkpoints predating anti-aliasing sampled directly, with or without a recipe.
+        recording_options["anti_alias"] = False
         recipe_path = project / "preprocessing.json"
         if recipe_path.exists():
             recipe = json.loads(recipe_path.read_text())

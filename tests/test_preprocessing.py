@@ -13,6 +13,7 @@ from click.testing import CliRunner
 from jax import config as jax_config  # Load once before tests temporarily patch sys.modules.
 import numpy as np
 import pandas as pd
+from scipy.signal import butter, sosfiltfilt
 
 from markolab_segment import kpmoseq as km
 from markolab_segment.cli import cli, estimate_cli, pca_cli, scan_cli
@@ -60,7 +61,9 @@ class PreprocessingTests(unittest.TestCase):
             for command, suffix in ((pca_cli, "_pca"), (cli, "_model_fit"), (scan_cli, "_kappa_scan")):
                 for root in (None, self.project / "custom"):
                     with self.subTest(command=command.name, runs_dir=root):
-                        options = [] if command is pca_cli else ["--latent-dim=6"]
+                        options = ["--stride=1"]
+                        if command is not pca_cli:
+                            options.append("--latent-dim=6")
                         if command is cli:
                             options.extend(["--output", str(labels)])
                         if root is not None:
@@ -71,6 +74,7 @@ class PreprocessingTests(unittest.TestCase):
                         self.assertEqual(run.parent, root or other.parent)
                         self.assertTrue(run.name.endswith(suffix), run.name)
                         recipe = json.loads((run / "preprocessing.json").read_text())
+                        self.assertNotIn("anti_alias", recipe)
                         self.assertEqual(recipe["sources"], [str(Path(path).resolve()) for path in inputs])
                         self.assertEqual(recipe["coordinate_scale"], 1000 if root else 1)
                         self.assertEqual(recipe["interpolate_gap_frames"], 5)
@@ -247,6 +251,103 @@ class PreprocessingTests(unittest.TestCase):
                 recipe = json.loads((model.call_args.args[1] / "preprocessing.json").read_text())
                 self.assertAlmostEqual(recipe["fps"], fps)
                 self.assertEqual(recipe["stride"], 2)
+                self.assertIs(recipe["anti_alias"], True)
+
+    def test_lowpass_before_sampling_and_clip_selection(self):
+        fps = 99.8355
+        times = np.arange(610) / fps
+        slow, fast = (np.sin(2 * np.pi * hz * times) for hz in (2, 40))
+        xyz = np.column_stack((slow, fast, slow + fast)).astype(np.float32)
+        frames = pd.DataFrame(xyz, columns=["nose_x_mm", "nose_y_mm", "nose_z_mm"])
+        frames.assign(session_uuid="a", timestamp=times, nose_confidence=.9).to_parquet(self.source)
+        trimmed = xyz[10:] * 2
+        for stride in (1, 2, 3):
+            with self.subTest(stride=stride):
+                _, segments, clips, *_ = km._prepare_recordings(
+                    self.source, bodyparts=["nose"], fps=fps, stride=stride, skip_start_seconds=.1,
+                    coordinate_scale=2, train_seconds=1.2,
+                )
+                key = "recording_0_segment_0"
+                pose, rows, indices = segments[key]
+                expected = trimmed
+                if stride > 1:
+                    sos = butter(4, fps / (2 * stride), fs=fps, output="sos")
+                    expected = sosfiltfilt(sos, trimmed.astype(float), axis=0, padlen=30).astype(np.float32)
+                    np.testing.assert_allclose(pose[20:-20, 0, 0], trimmed[::stride][20:-20, 0], atol=1e-5)
+                    self.assertLess(np.max(np.abs(pose[20:-20, 0, 1])), .001)
+                self.assertEqual(pose.dtype, np.float32)
+                np.testing.assert_array_equal(pose[:, 0], expected[::stride])
+                np.testing.assert_array_equal(rows, np.arange(10, 610))
+                np.testing.assert_array_equal(indices, np.arange(600) // stride)
+                for half, fraction in enumerate((.25, .75)):
+                    center = times[10] + fraction * (times[-1] - times[10])
+                    selected = np.abs(times[10::stride] - center) < .6
+                    np.testing.assert_array_equal(clips[f"{key}_clip_{half}"], pose[selected])
+
+    def test_lowpass_isolates_landmarks_missing_ticks_and_segments(self):
+        ticks = np.r_[0:90, 91:155, 170:250]
+        xyz = np.random.default_rng(7).normal(size=(250, 2, 3)).astype(np.float32)
+        scores = np.full((250, 2), .9, dtype=np.float32)
+        scores[30, 0] = .1
+        xyz[123, 0, 1] = np.nan
+        parts = ["nose", "hip"]
+        frames = pd.DataFrame({"session_uuid": "a", "timestamp": ticks / 100})
+        for j, part in enumerate(parts):
+            frames[f"{part}_confidence"] = scores[ticks, j]
+            for axis, values in zip("xyz", xyz[ticks, j].T):
+                frames[f"{part}_{axis}_mm"] = values
+        frames.to_parquet(self.source)
+        keys, segments, _, _, _, conf, *_ = km._prepare_recordings(
+            self.source, bodyparts=parts, stride=3, skip_start_seconds=0,
+        )
+        pd.testing.assert_frame_equal(keys, frames[["session_uuid", "timestamp"]])
+        xyz[[30, 123], 0] = xyz[90] = np.nan
+        scores[[30, 123], 0] = scores[90] = 0
+        # The first 30 nose ticks stay raw. The 31 ticks after tick 123 are filtered.
+        sos = butter(4, 1 / 3, output="sos")
+        for part, spans in enumerate(([(31, 90), (91, 123), (124, 155)], [(0, 90), (91, 155)])):
+            for start, stop in spans + [(170, 250)]:
+                span = xyz[start:stop, part]
+                span[:] = sosfiltfilt(sos, span.astype(float), axis=0, padlen=30)
+        for index, (start, stop) in enumerate(((0, 155), (170, 250))):
+            key = f"recording_0_segment_{index}"
+            pose, rows, indices = segments[key]
+            expected_rows = np.flatnonzero((ticks >= start) & (ticks < stop))
+            np.testing.assert_array_equal(rows, expected_rows)
+            np.testing.assert_array_equal(indices, (ticks[expected_rows] - start) // 3)
+            np.testing.assert_array_equal(pose, xyz[start:stop:3])
+            np.testing.assert_array_equal(conf[key], scores[start:stop:3])
+
+    def test_checkpoint_lowpass_requires_enabled_recipe_marker(self):
+        xyz = np.random.default_rng(1).normal(size=(120, 3)).astype(np.float32)
+        frames = pd.DataFrame(xyz, columns=["nose_x_mm", "nose_y_mm", "nose_z_mm"])
+        frames.assign(session_uuid="a", timestamp=np.arange(120) / 90, nose_confidence=.9).to_parquet(self.source)
+        metrics = dict(source=str(self.source), model_fps=30, final_iteration=5, syllable_order=[0])
+        (self.project / "fit_metrics.json").write_text(json.dumps(metrics))
+        self.kpms.load_config.return_value["bodyparts"] = ["nose"]
+        self.kpms.load_checkpoint.return_value = ({}, None, None, 5)
+        filtered = sosfiltfilt(butter(4, 1 / 3, output="sos"), xyz.astype(float), axis=0, padlen=30)
+        path = self.project / "preprocessing.json"
+        for marker in ("no recipe", True, False, "missing"):
+            if marker is True:
+                km._save_preprocessing(self.project, None, fps=90, stride=3, skip_start_seconds=0)
+                recipe = json.loads(path.read_text())
+            elif marker is False:
+                recipe["anti_alias"] = False
+                path.write_text(json.dumps(recipe))
+            elif marker == "missing":
+                recipe.pop("anti_alias")
+                path.write_text(json.dumps(recipe))
+            expected = filtered.astype(np.float32) if marker is True else xyz
+            for posterior_only, target in ((False, "_label_frames"), (True, "_save_posterior_probabilities")):
+                with self.subTest(marker=marker, posterior_only=posterior_only), patch.dict(
+                    "sys.modules", {"keypoint_moseq": self.kpms},
+                ), patch.object(km, target, side_effect=StopAfterPreparation) as apply:
+                    with self.assertRaises(StopAfterPreparation):
+                        km.fit_syllables(self.source, apply_checkpoint=self.project, fps=90, stride=3,
+                                         posterior_only=posterior_only, consensus_movies=False)
+                    pose = apply.call_args.args[2]["recording_0_segment_0"][0]
+                    np.testing.assert_array_equal(pose[:, 0], expected[::3])
 
     def test_scan_frame_cap_is_shared_across_files_and_includes_bridged_gaps(self):
         ticks = np.delete(np.arange(50), [5, 6])
@@ -259,7 +360,7 @@ class PreprocessingTests(unittest.TestCase):
         last = self.project / "last.parquet"
         frames.assign(session_uuid="b").to_parquet(last)
         inputs = [self.source, other, last]
-        options = dict(bodyparts=["nose"], fps=10, skip_start_seconds=0, since=datetime(2026, 9, 5))
+        options = dict(bodyparts=["nose"], fps=10, stride=1, skip_start_seconds=0, since=datetime(2026, 9, 5))
         keys, _, training, _, _, scores, *_ = km._prepare_recordings(
             [*inputs, self.project / "never-opened.parquet"], max_frames=75, **options,
         )
@@ -471,6 +572,11 @@ class PreprocessingTests(unittest.TestCase):
                 self.assertEqual(prepare.call_args.kwargs["interpolate_gap_frames"], gap)
                 self.assertEqual(prepare.call_args.kwargs["skip_start_seconds"], skip)
                 self.assertEqual(prepare.call_args.kwargs["min_segment_frames"], 10)
+                self.assertEqual(prepare.call_args.kwargs["stride"], 3)
+            with self.assertRaises(StopAfterPreparation):
+                CliRunner().invoke(cli, [str(self.source), "--apply-checkpoint", str(self.project), "--fps=30"],
+                                   catch_exceptions=False)
+            self.assertEqual(prepare.call_args.kwargs["stride"], 1)
 
     def test_training_bouts_do_not_merge_across_sequence_boundaries(self):
         def durations(states):

@@ -129,7 +129,7 @@ def _settings(segments, times, fps, stride, minimum, gap, gap_factor, max_loss):
 
 
 def diagnose_stability(
-    source, *, runs_dir=None, fps=None, stride=1, min_segment_frames=km.MIN_SEGMENT_FRAMES,
+    source, *, runs_dir=None, fps=None, stride=km.DEFAULT_STRIDE, min_segment_frames=km.MIN_SEGMENT_FRAMES,
     interpolate_gap_frames=km.DEFAULT_INTERPOLATE_GAP_FRAMES, gap_factor=km.GAP_FACTOR,
     latent_dim=6, anterior=km.ANTERIOR, posterior=km.POSTERIOR,
     checkpoint=None, iteration=None, max_loss_fraction=.01, **recording_options,

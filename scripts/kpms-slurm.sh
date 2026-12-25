@@ -6,7 +6,7 @@
 # Scans use --kappa-min 1e3 --kappa-max 1e6 --num-kappas 10 (log-spaced), or repeat --kappa for a custom list.
 # Use -- before the inputs to force all remaining tokens to be file names.
 # All three commands accept --min-segment-frames, --interpolate-gap-frames and --gap-factor.
-# Default GPU jobs use stride 1, float32, and uniform half-widths 0.001/0.10/0.001
+# Default GPU jobs use stride 3, float32, and uniform half-widths 0.001/0.3/0.001
 # for PCA/AR initialization/SLDS. --added-noise-level N overrides all three.
 # Use --ar-noise-level N for initialization alone, or --double-precision-ar for mixed precision.
 # All jobs use four CPUs. Standalone PCA runs on CPU. Scans and training request
@@ -19,7 +19,7 @@ make_kpmoseq_train()      { _kpms_slurm_job train "$@"; }
 _kpms_slurm_job() {
     local task=$1
     shift
-    local flag value cmd stride=1 train_seconds=0 precision=--single-precision
+    local flag value cmd stride=3 train_seconds=0 precision=--single-precision
     local apply_batch_size=16 apply_mode=--apply-parallel movies=1 legacy=1 latent= kappa=
     local large_gpus='H200|H100|A100-80GB'
     # depth-keys uses CUDA 12. Remove V100-32GB if upgrading to CUDA 13.
