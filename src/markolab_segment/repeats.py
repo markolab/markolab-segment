@@ -67,18 +67,33 @@ def _project_events(qc, timing, names, n, h5):
             available and (type(event["frame_id"]) is not int or event["frame_id"] < 0)
         ):
             raise ValueError("Missing or invalid repeated trigger evidence.")
+        # A shared skipped trigger can interrupt a delay. The crossing image
+        # is excluded, with ordinary delayed steps on either side of the gap.
+        gaps = event.get("gap_missing_slots", [])
+        rows = event.get("gap_source_rows", [])
+        if (
+            not isinstance(gaps, list) or not isinstance(rows, list)
+            or (gaps and not available)
+            or any(type(s) is not int or not r < s < end - 1 for s in gaps)
+            or any(b <= a + 1 for a, b in zip(gaps, gaps[1:]))
+            or any(type(row) is not int for row in rows)
+            or rows != [s + 1 for s in gaps]
+        ):
+            raise ValueError(f"Invalid shared gap evidence for {camera} repeat at source row {r}.")
         if camera == ref and available:
             if "frame_id" not in h5 or not np.all(
                 h5["frame_id"][r - 1 : r + 1] == event["frame_id"]
             ):
                 raise ValueError("Repeated reference frame and trigger disagree.")
-            if np.any(np.diff(h5["frame_id"][r : end + 1]) != 1):
-                raise ValueError("Delayed reference triggers must advance by one.")
+            steps = 1 + np.isin(np.arange(r, end), gaps)
+            if not np.array_equal(np.diff(h5["frame_id"][r : end + 1]), steps):
+                raise ValueError(f"Delayed reference triggers disagree with reported gaps at source rows {r}–{end}.")
         ends[i] = end
         raw[i, r] = True
         affected[r] = True
         affected[start:stop] = True
         slots[i, r:end] += 1
+        slots[i, gaps] = -1
         slots[i, end] = -1
     return slots, raw, affected
 

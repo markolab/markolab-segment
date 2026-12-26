@@ -211,23 +211,31 @@ class MergeTests(unittest.TestCase):
                 self.assertNotEqual(result.exit_code, 0)
                 self.assertEqual(self.output.read_bytes(), previous)
 
-    def repeat_recording(self, name):
+    def repeat_recording(self, name, *, shared_gap=False):
         source, ids = self.trigger_pair(name)
         meta = toml.load(source.with_suffix(".toml"))
         timing = meta["time_alignment"]
         meta["cameras"] = timing["source_cameras"] = ["other", "ref"]
         timing["max_skew_ms"] = 6.
-        timing["cameras"]["ref"].update(withheld_rows=2, withheld_output_ranges=[[7, 8], [11, 12]],
-                                         matched_rows=10, reassigned_rows=2,
-                                         frame_id_issue_source_ranges=[[5, 8], [11, 12]])
+        start = 4 if shared_gap else 5
+        affected = np.zeros(12, bool)
+        affected[start:8] = affected[11] = True
+        withheld = [[5, 6], [7, 8], [11, 12]] if shared_gap else [[7, 8], [11, 12]]
+        timing["cameras"]["ref"].update(withheld_rows=len(withheld), withheld_output_ranges=withheld,
+                                         matched_rows=12 - len(withheld), reassigned_rows=2,
+                                         frame_id_issue_source_ranges=[[start, 8], [11, 12]])
         timing["cameras"]["other"].update(withheld_rows=4, matched_rows=8, withheld_output_ranges=[[8, 12]])
-        timing["frame_id_qc"].update(affected_rows=4, affected_output_ranges=[[5, 8], [11, 12]])
-        ids[6:8] -= 1
+        timing["frame_id_qc"].update(affected_rows=int(affected.sum()), affected_output_ranges=[[start, 8], [11, 12]])
+        ids[start:8] = ids[start - 1] + np.arange(8 - start)
+        if shared_gap:
+            ids[6:] += 1
         ids[11] = ids[10]
         events = [dict(camera="ref", source_row=r, duplicate_of=r-1, pixels_verified=True,
                        frame_index=r-1, frame_id=int(ids[r]), missing_slot=end,
-                       output_start=r, output_stop=end+1) for r, end in [(5, 7), (11, 11)]]
-        summary = dict(status="excluded", event_count=2, affected_rows=4,
+                       output_start=r, output_stop=end+1) for r, end in [(start, 7), (11, 11)]]
+        if shared_gap:
+            events[0].update(gap_source_rows=[6], gap_missing_slots=[5])
+        summary = dict(status="excluded", event_count=2, affected_rows=int(affected.sum()),
                        reassigned_observations=2, no_aligned_view_rows=1)
         timing["repeated_frames"] = dict(schema=1, events=events, max_pairwise_skew_ms=2.0,
             flag_dataset="repeated_frame_affected", count_dataset="aligned_camera_count",
@@ -235,27 +243,29 @@ class MergeTests(unittest.TestCase):
         source.with_suffix(".toml").write_text(toml.dumps(meta))
         with h5py.File(source, "r+") as h:
             maps = h["source_row"][:]
-            maps[1, 5:8] = [6, 7, -1]
+            maps[1, start:8] = [5, -1, 7, -1] if shared_gap else [6, 7, -1]
+            if shared_gap:
+                h["device_timestamp_ref"][6:] -= .01
+                h["source_frame_id"][0, 2:8] += 1
             maps[1, 11] = -1
             h["source_row"][:] = maps
             h["frame_id"][:] = ids
             h["source_frame_id"][1] = np.where(maps[1] >= 0, ids[maps[1]], -1)
             raw = np.zeros_like(maps, bool)
-            raw[1, [5, 11]] = True
+            raw[1, [start, 11]] = True
             h["source_frame_repeated"] = raw
             h["source_frame_repeated"].attrs["cameras"] = ["other", "ref"]
             h["source_frame_repeated"].attrs["reference_camera"] = "ref"
-            affected = np.isin(np.arange(12), [5, 6, 7, 11])
             h["frame_id_affected"][:] = affected
-            h["frame_id_affected"].attrs["affected_rows"] = 4
+            h["frame_id_affected"].attrs["affected_rows"] = summary["affected_rows"]
             h["repeated_frame_affected"] = affected
             h["repeated_frame_affected"].attrs.update(summary)
             h["aligned_camera_count"] = (maps >= 0).sum(0)
             for key in ("merged_keypoints_smooth", "merged_keypoints_conservative"):
                 h[key][-1] = np.nan
             h["merged_keypoints_confidence"][8:, :, 0] = np.nan
-            h["merged_keypoints_confidence"][7, :, 1] = np.nan
-            h["merged_keypoints_confidence"][11, :, 1] = np.nan
+            for lo, hi in withheld:
+                h["merged_keypoints_confidence"][lo:hi, :, 1] = np.nan
             h["proj_point_conf"] = h["merged_keypoints_confidence"][:].transpose(2, 0, 1)
         return source, ids
 
@@ -281,6 +291,45 @@ class MergeTests(unittest.TestCase):
             for field in ("ear_x_mm", "ear_y_mm", "ear_z_mm", "hip_confidence"):
                 self.assertIsNone(table[field][11].as_py())
             self.assertEqual(table["no_aligned_views"].null_count, 12)
+
+    def test_shared_gap_during_reference_delay_withholds_crossing_image(self):
+        source, ids = self.repeat_recording("gap", shared_gap=True)
+        for fit in ("original", "conservative"):
+            result = self.merge(source, "--trajectory", fit, "--overwrite")
+            self.assertEqual(result.exit_code, 0, result.output)
+            table = pq.read_table(self.output)
+            self.assertEqual(table["frame_id"].to_pylist(), ids.tolist())
+            self.assertEqual(table["reference_source_row"].to_pylist()[4:8], [5, None, 7, None])
+            self.assertEqual(table["reference_source_frame_id"].to_pylist()[4:8], [ids[5], None, ids[7], None])
+            self.assertEqual(table["excluded_cameras"][5].as_py(), ["ref"])
+            self.assertEqual(table["aligned_camera_count"].to_pylist()[4:8], [2, 1, 2, 1])
+            self.assertEqual(table["repeated_frame_affected"].to_pylist()[4:8], [True]*4)
+
+    def test_shared_gap_requires_matching_evidence(self):
+        for case in ("unreported", "wrong_row", "unpaired", "wrong_step", "crossing_image"):
+            with self.subTest(case=case):
+                source, _ = self.repeat_recording(case, shared_gap=True)
+                sidecar = source.with_suffix(".toml")
+                meta = toml.load(sidecar)
+                event = meta["time_alignment"]["repeated_frames"]["events"][0]
+                if case == "unreported":
+                    del event["gap_missing_slots"], event["gap_source_rows"]
+                elif case == "wrong_row":
+                    event["gap_source_rows"] = [7]
+                elif case == "unpaired":
+                    del event["gap_source_rows"]
+                elif case == "wrong_step":
+                    with h5py.File(source, "r+") as h:
+                        h["frame_id"][6:8] += 1
+                        h["source_frame_id"][1, 6] += 1
+                else:
+                    with h5py.File(source, "r+") as h:
+                        h["source_row"][1, 5] = 6
+                        h["source_frame_id"][1, 5] = h["frame_id"][6]
+                        h["aligned_camera_count"][5] = 2
+                sidecar.write_text(toml.dumps(meta))
+                self.assertNotEqual(self.merge(source).exit_code, 0)
+                self.assertFalse(self.output.exists())
 
     def test_repeated_frame_without_trigger_columns_never_invents_a_trigger(self):
         source, _ = self.repeat_recording("without_ids")
