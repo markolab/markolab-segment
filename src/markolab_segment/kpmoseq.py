@@ -2264,6 +2264,21 @@ def fit_syllables(
     return probability_path if posterior_only else output
 
 
+def _save_scan_durations(figure, model_fps, path):
+    """Show durations in seconds and keep the kappa legend below both panels."""
+    figure.set_size_inches(11, 4)
+    for ax, label in zip(figure.axes, ("Median duration (s)", "Final median duration (s)")):
+        ax.yaxis.set_major_formatter(lambda frames, _: f"{frames / model_fps:.3g}")
+        ax.set_ylabel(label)
+        if legend := ax.get_legend():
+            legend.remove()
+            figure.legend(*ax.get_legend_handles_labels(), title="κ", ncol=7, frameon=False,
+                          loc="upper center", bbox_to_anchor=(.5, 0))
+    figure.tight_layout()
+    # Include every legend row without shrinking the plots as the scan grows.
+    figure.savefig(path, dpi=160, bbox_inches="tight")
+
+
 def scan_kappa(
     source, *, output=None, kappas=SCAN_KAPPAS, target_duration=TARGET_DURATION,
     fps=None, stride=DEFAULT_STRIDE, anterior=ANTERIOR, posterior=POSTERIOR, latent_dim=None,
@@ -2345,7 +2360,10 @@ def scan_kappa(
         logger.warning("All candidates encountered NaNs. See %s", project / "fit_status.csv")
         return project
     kappas = [row["kappa"] for row in completed]
-    figure, median_frames = kpms.plot_kappa_scan(kappas, project, prefix)
+    # Keypoint-MoSeq tries to fit its single-column legend before we replace it.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Tight layout not applied", category=UserWarning)
+        figure, median_frames = kpms.plot_kappa_scan(kappas, project, prefix)
     durations = np.asarray(median_frames) / model_fps
     summary = pd.DataFrame({
         "kappa": kappas,
@@ -2372,12 +2390,7 @@ def scan_kappa(
         "target_duration_seconds": target_duration,
         "distance_to_target_seconds": np.abs(durations - target_duration),
     }).merge(pd.DataFrame(completed), on="kappa")
-    # Keypoint-MoSeq draws both duration panels in model frames.
-    for ax, label in zip(figure.axes, ("Median duration (s)", "Final median duration (s)")):
-        ax.yaxis.set_major_formatter(lambda frames, _: f"{frames / model_fps:.3g}")
-        ax.set_ylabel(label)
-    figure.tight_layout()
-    figure.savefig(project / "durations.png", dpi=160)
+    _save_scan_durations(figure, model_fps, project / "durations.png")
     summary.sort_values("distance_to_target_seconds").to_csv(project / "summary.csv", index=False)
     for kappa, duration in zip(kappas, durations):
         logger.info("Kappa %.6g: median syllable duration %.3f s", kappa, duration)

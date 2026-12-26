@@ -475,6 +475,34 @@ class PreprocessingTests(unittest.TestCase):
         self.assertEqual(pd.read_csv(failed / "fit_status.csv").status.tolist(), ["sampler_nan"] * 2)
         self.assertFalse((failed / "summary.csv").exists())
 
+    def test_large_scan_legend_fits_below_both_panels(self):
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+        from PIL import Image
+
+        heights = []
+        for count in (20, 50):
+            figure = Figure(figsize=(8, 2.5))
+            canvas = FigureCanvasAgg(figure)
+            history, final = figure.subplots(1, 2)
+            kappas = np.geomspace(1e3, 1e6, count)
+            for i, kappa in enumerate(kappas):
+                history.plot([0, i], label=f"{kappa:.1e}")
+            history.legend(loc="center left", bbox_to_anchor=(1, .5))
+            final.scatter(kappas, np.arange(count))
+            final.set_xscale("log")
+            path = self.project / "durations.png"
+            km._save_scan_durations(figure, 33.3, path)
+            canvas.draw()
+            self.assertIsNone(history.get_legend())
+            legend, = figure.legends
+            self.assertEqual(len(legend.get_texts()), count)
+            for ax in figure.axes:
+                self.assertLess(legend.get_window_extent().y1, ax.get_tightbbox(canvas.get_renderer()).y0)
+            with Image.open(path) as image:
+                heights.append(image.height)
+        self.assertGreater(heights[1], heights[0])
+
     def test_scan_reports_seconds_from_timestamps_or_explicit_fps(self):
         from matplotlib.figure import Figure
 
